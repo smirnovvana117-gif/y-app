@@ -140,7 +140,7 @@ OWN_CHANNEL_URL = OWN_CHANNEL_URL.strip() or key("OWN_CHANNEL_URL")
 OWN_CHANNEL_ID = norm_chat_id(OWN_CHANNEL_ID.strip() or key("OWN_CHANNEL_ID"))
 ADMIN_IDS = set(ADMIN_IDS) | {int(x) for x in os.getenv("ADMIN_IDS", "").split(",") if x.strip()}
 
-WITHDRAW_CHANNEL = "@AvoReputation"
+WITHDRAW_CHANNEL = "@srarsReputation"
 FLYER_URL = "https://api.flyerhubs.com"
 FLYER_LIMIT = 10  # сколько заданий Flyer закрепляет за пользователем (макс. 10)
 FLOWLY_URL = "https://flowly.guru/api/v1"
