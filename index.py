@@ -4012,7 +4012,356 @@ async def a_set_value(m: Message, state: FSMContext):
     await state.clear()
     text, markup = await settings_view()
     await m.answer("✅ Сохранено\n\n" + text, reply_markup=markup)
+ 
+# ============================== МОИ СПОНСОРЫ (с лимитом подписок) ==============================
+# Вставить целиком ПЕРЕД заголовком «FASTAPI-ПРИЛОЖЕНИЕ». Остальной код не меняется.
+REQUIRED_COLUMNS["tasks"]["max_subs"] = "INTEGER DEFAULT 0"   # 0 = без лимита
+SCHEMA_V = "11"   # чтобы новая колонка добавилась в существующую базу
 
+
+class SpSt(StatesGroup):
+    url = State()
+    chat = State()
+    limit = State()
+    reward = State()
+    edit = State()
+
+
+SP_CANCEL = kb([btn("✖️ Отмена", cb="sp:list", style="danger")])
+
+
+async def sp_count(tid: int) -> int:
+    return (await fetchone("SELECT COUNT(*) c FROM user_tasks WHERE task_id=? AND status='done'", (tid,)))["c"]
+
+
+async def sp_check_limit(bot, tid: int):
+    """Выключает спонсора, когда набрано нужное число подписок."""
+    t = await fetchone("SELECT * FROM tasks WHERE id=?", (tid,))
+    if not t or not t["active"] or not t["max_subs"]:
+        return
+    done = await sp_count(tid)
+    if done < t["max_subs"]:
+        return
+    await run("UPDATE tasks SET active=0 WHERE id=?", (tid,))
+    if bot is None:
+        return
+    for aid in ADMIN_IDS:
+        try:
+            await bot.send_message(aid, f"🏁 Спонсор #{tid} набрал {done}/{t['max_subs']} подписок и выключен.\n"
+                                        f"{esc(t['url'])}")
+        except Exception:
+            pass
+
+
+# ---- подключаем лимит к уже существующим функциям ----
+_sp_complete_task = complete_task
+_sp_gate_check_one = gate_check_one
+_sp_gate_mark = gate_mark
+_sp_admin_menu = admin_menu
+_SP_BOT = {"bot": None}
+
+
+async def complete_task(bot, uid: int, t):
+    ok = await _sp_complete_task(bot, uid, t)
+    if ok:
+        await sp_check_limit(bot, t["id"])
+    return ok
+
+
+async def gate_check_one(src: str, row, uid: int, bot=None) -> str:
+    _SP_BOT["bot"] = bot
+    return await _sp_gate_check_one(src, row, uid, bot)
+
+
+async def gate_mark(src: str, row, status: str, uid: int = None) -> int:
+    n = await _sp_gate_mark(src, row, status, uid)
+    if n and src == "own" and status == "done":
+        await sp_check_limit(_SP_BOT["bot"], row["id"])
+    return n
+
+
+def admin_menu():
+    text, markup = _sp_admin_menu()
+    rows = list(markup.inline_keyboard)
+    rows.insert(-1, [btn("🤝 Мои спонсоры", cb="sp:list", style="success")])
+    return text, kb(*rows)
+
+
+# ---- список и карточка ----
+async def sp_list_view(page: int = 0):
+    total = (await fetchone("SELECT COUNT(*) c FROM tasks"))["c"]
+    rows = await fetchall("SELECT * FROM tasks ORDER BY id DESC LIMIT 10 OFFSET ?", (page * 10,))
+    btns = []
+    for t in rows:
+        place = "📌" if t["gate"] else "💎"
+        kind = "📢" if t["kind"] == "channel" else "🤖"
+        btns.append([btn(f"{'🟢' if t['active'] else '⚪'} #{t['id']} {place}{kind} "
+                         f"{await sp_count(t['id'])}/{t['max_subs'] or '∞'} {t['url'][-25:]}",
+                         cb=f"sp:v:{t['id']}")])
+    nav = []
+    if page > 0:
+        nav.append(btn("⬅️", cb=f"sp:p:{page - 1}"))
+    if (page + 1) * 10 < total:
+        nav.append(btn("➡️", cb=f"sp:p:{page + 1}"))
+    if nav:
+        btns.append(nav)
+    btns.append([btn("➕ Добавить спонсора", cb="sp:add", style="success")])
+    btns.append(A_BACK)
+    return (f"🤝 <b>Мои спонсоры</b>: {total}\n\n📌 окно /start · 💎 раздел «Задание»\n"
+            f"Цифры: подписалось / лимит"), kb(*btns)
+
+
+async def sp_card(tid: int):
+    t = await fetchone("SELECT * FROM tasks WHERE id=?", (tid,))
+    if not t:
+        return await sp_list_view()
+    unsub = (await fetchone("SELECT COUNT(*) c FROM user_tasks WHERE task_id=? AND penalized=1", (tid,)))["c"]
+    text = (f"🤝 <b>Спонсор #{tid}</b>\n\n"
+            f"Где: {'📌 окно /start' if t['gate'] else '💎 раздел «Задание»'}\n"
+            f"Тип: {'📢 канал' if t['kind'] == 'channel' else '🤖 бот (запуск не проверяется)'}\n"
+            f"Ссылка: {esc(t['url'])}\n"
+            f"ID: <code>{esc(t['chat_id']) or '— без проверки'}</code>\n"
+            f"Подписок: <b>{await sp_count(tid)}</b> из <b>{t['max_subs'] or '∞'}</b> · отписались: {unsub}\n"
+            + ("" if t["gate"] else f"Награда: {fmt(t['reward'])} ⭐\n")
+            + f"Статус: {'🟢 включён' if t['active'] else '⚪ выключен'}")
+    rows = [[btn("🎯 Лимит подписок", cb=f"sp:e:max_subs:{tid}", style="primary"),
+             btn("🔗 Ссылка", cb=f"sp:e:url:{tid}", style="primary")]]
+    second = []
+    if t["kind"] == "channel":
+        second.append(btn("🆔 ID канала", cb=f"sp:e:chat_id:{tid}"))
+    if not t["gate"]:
+        second.append(btn("💰 Награда", cb=f"sp:e:reward:{tid}"))
+    if second:
+        rows.append(second)
+    rows.append([btn("⚪ Выключить" if t["active"] else "🟢 Включить", cb=f"sp:t:{tid}", style="success"),
+                 btn("🗑 Удалить", cb=f"sp:d:{tid}", style="danger")])
+    rows.append([btn("◀️ Назад", cb="sp:list")])
+    return text, kb(*rows)
+
+
+@admin.callback_query(F.data == "sp:list")
+@admin.callback_query(F.data.startswith("sp:p:"))
+async def sp_list(c: CallbackQuery, state: FSMContext):
+    await state.clear()
+    page = int(c.data.split(":")[2]) if c.data.startswith("sp:p:") else 0
+    await edit(c, *await sp_list_view(page))
+    await c.answer()
+
+
+@admin.callback_query(F.data.startswith("sp:v:"))
+async def sp_view(c: CallbackQuery, state: FSMContext):
+    await state.clear()
+    await edit(c, *await sp_card(int(c.data.split(":")[2])))
+    await c.answer()
+
+
+@admin.callback_query(F.data.startswith("sp:t:"))
+async def sp_toggle(c: CallbackQuery):
+    tid = int(c.data.split(":")[2])
+    t = await fetchone("SELECT * FROM tasks WHERE id=?", (tid,))
+    if not t:
+        return await c.answer("Не найден")
+    if not t["active"] and t["max_subs"] and await sp_count(tid) >= t["max_subs"]:
+        return await c.answer("Лимит набран. Сначала увеличь лимит.", show_alert=True)
+    await run("UPDATE tasks SET active=1-active WHERE id=?", (tid,))
+    await edit(c, *await sp_card(tid))
+    await c.answer()
+
+
+@admin.callback_query(F.data.startswith("sp:d:"))
+async def sp_delete_ask(c: CallbackQuery):
+    tid = int(c.data.split(":")[2])
+    await edit(c, f"Удалить спонсора #{tid}? Штрафы за отписку от него перестанут действовать.\n"
+                  f"Чтобы сохранить штрафы, просто выключи его.",
+               kb([btn("🗑 Да, удалить", cb=f"sp:dy:{tid}", style="danger"),
+                   btn("◀️ Нет", cb=f"sp:v:{tid}")]))
+    await c.answer()
+
+
+@admin.callback_query(F.data.startswith("sp:dy:"))
+async def sp_delete(c: CallbackQuery):
+    tid = int(c.data.split(":")[2])
+    await run("DELETE FROM tasks WHERE id=?", (tid,))
+    await run("DELETE FROM gate_items WHERE src='own' AND row_id=?", (tid,))
+    await edit(c, *await sp_list_view())
+    await c.answer("Удалено")
+
+
+# ---- добавление ----
+@admin.callback_query(F.data == "sp:add")
+async def sp_add(c: CallbackQuery, state: FSMContext):
+    await state.clear()
+    await edit(c, "Где показывать спонсора?",
+               kb([btn("📌 Окно /start", cb="sp:w:1", style="primary"),
+                   btn("💎 Задание", cb="sp:w:0", style="success")],
+                  [btn("✖️ Отмена", cb="sp:list", style="danger")]))
+    await c.answer()
+
+
+@admin.callback_query(F.data.startswith("sp:w:"))
+async def sp_where(c: CallbackQuery, state: FSMContext):
+    await state.update_data(gate=int(c.data.split(":")[2]))
+    await edit(c, "Что это за спонсор?",
+               kb([btn("📢 Канал", cb="sp:k:channel", style="primary"),
+                   btn("🤖 Бот", cb="sp:k:bot", style="success")],
+                  [btn("✖️ Отмена", cb="sp:list", style="danger")]))
+    await c.answer()
+
+
+@admin.callback_query(F.data.startswith("sp:k:"))
+async def sp_kind(c: CallbackQuery, state: FSMContext):
+    if "gate" not in await state.get_data():
+        return await c.answer("Начни добавление заново", show_alert=True)
+    await state.update_data(kind=c.data.split(":")[2], chat="")
+    await state.set_state(SpSt.url)
+    await edit(c, "🔗 Отправь ссылку (https://...)", SP_CANCEL)
+    await c.answer()
+
+
+async def sp_bot_error(bot, cid: str):
+    """None, если бот админ канала, иначе текст ошибки."""
+    try:
+        me = await bot.get_me()
+        bm = await bot.get_chat_member(tg_chat(cid), me.id)
+    except Exception as ex:
+        return f"❌ Не могу открыть канал: {esc(str(ex)[:200])}"
+    if bm.status not in ("administrator", "creator"):
+        return "❌ Бот не админ в этом канале. Сделай его админом и отправь ещё раз."
+    return None
+
+
+async def sp_ask_limit(m: Message, state: FSMContext):
+    await state.set_state(SpSt.limit)
+    await m.answer("🎯 Сколько подписок нужно этому спонсору? (<code>0</code> = без лимита)",
+                   reply_markup=SP_CANCEL)
+
+
+@admin.message(SpSt.url, F.text)
+async def sp_url(m: Message, state: FSMContext):
+    url = m.text.strip()
+    if not url.startswith(("https://", "http://")):
+        return await m.answer("❌ Ссылка должна начинаться с https://", reply_markup=SP_CANCEL)
+    await state.update_data(url=url)
+    d = await state.get_data()
+    if d["kind"] == "bot":
+        return await sp_ask_limit(m, state)
+    pub = re.match(r"https?://t\.me/([A-Za-z][A-Za-z0-9_]{3,})/?(?:\?.*)?$", url)
+    if pub:
+        err = await sp_bot_error(m.bot, "@" + pub.group(1))
+        if err:
+            return await m.answer(err, reply_markup=SP_CANCEL)
+        await state.update_data(chat="@" + pub.group(1))
+        return await sp_ask_limit(m, state)
+    await state.set_state(SpSt.chat)
+    await m.answer("Перешли пост из канала или отправь его ID (-100…)."
+                   + ("" if d["gate"] else "\nИли «-», чтобы не проверять подписку."), reply_markup=SP_CANCEL)
+
+
+@admin.message(SpSt.chat)
+async def sp_chat(m: Message, state: FSMContext):
+    d = await state.get_data()
+    origin = getattr(m.forward_origin, "chat", None)
+    raw = str(origin.id) if origin else (m.text or "").strip()
+    if raw == "-" and not d["gate"]:
+        return await sp_ask_limit(m, state)
+    cid = norm_chat_id(raw)
+    if not (re.fullmatch(r"-100\d{5,}", cid) or cid.startswith("@")):
+        return await m.answer("❌ Нужен ID вида -100… или пост из канала", reply_markup=SP_CANCEL)
+    err = await sp_bot_error(m.bot, cid)
+    if err:
+        return await m.answer(err, reply_markup=SP_CANCEL)
+    await state.update_data(chat=cid)
+    await sp_ask_limit(m, state)
+
+
+async def sp_save(m: Message, state: FSMContext, reward: float):
+    d = await state.get_data()
+    cur = await db.execute("INSERT INTO tasks(kind,url,chat_id,reward,active,gate,max_subs) VALUES(?,?,?,?,1,?,?)",
+                           (d["kind"], d["url"], d["chat"], reward, d["gate"], d["limit"]))
+    await state.clear()
+    text, markup = await sp_card(cur.lastrowid)
+    await m.answer("✅ Спонсор добавлен\n\n" + text, reply_markup=markup)
+
+
+@admin.message(SpSt.limit, F.text)
+async def sp_limit(m: Message, state: FSMContext):
+    v = m.text.strip()
+    if not re.fullmatch(r"\d{1,9}", v):
+        return await m.answer("❌ Введи целое число (0 = без лимита)", reply_markup=SP_CANCEL)
+    await state.update_data(limit=int(v))
+    if (await state.get_data())["gate"]:
+        return await sp_save(m, state, DEFAULT_TASK_REWARD)
+    await state.set_state(SpSt.reward)
+    await m.answer("💰 Награда за подписку в ⭐ (например <code>0.25</code>)", reply_markup=SP_CANCEL)
+
+
+def sp_number(v: str):
+    """Положительное число или None."""
+    try:
+        x = float(v.strip().replace(",", "."))
+    except ValueError:
+        return None
+    return x if 0 < x < 1e9 else None
+
+
+@admin.message(SpSt.reward, F.text)
+async def sp_reward(m: Message, state: FSMContext):
+    r = sp_number(m.text)
+    if r is None:
+        return await m.answer("❌ Введи число больше нуля", reply_markup=SP_CANCEL)
+    await sp_save(m, state, r)
+
+
+# ---- изменение ----
+@admin.callback_query(F.data.startswith("sp:e:"))
+async def sp_edit(c: CallbackQuery, state: FSMContext):
+    _, _, field, tid = c.data.split(":")
+    await state.set_state(SpSt.edit)
+    await state.update_data(field=field, tid=int(tid))
+    prompt = {"max_subs": "Новый лимит подписок (всего, 0 = без лимита):",
+              "url": "Новая ссылка на этот же канал/бота:",
+              "chat_id": "Новый ID канала (-100… или @username):",
+              "reward": "Новая награда в ⭐:"}[field]
+    await edit(c, prompt, kb([btn("✖️ Отмена", cb=f"sp:v:{tid}", style="danger")]))
+    await c.answer()
+
+
+@admin.message(SpSt.edit, F.text)
+async def sp_edit_value(m: Message, state: FSMContext):
+    d = await state.get_data()
+    field, tid, v = d["field"], d["tid"], m.text.strip()
+    t = await fetchone("SELECT * FROM tasks WHERE id=?", (tid,))
+    if not t:
+        await state.clear()
+        return await m.answer("Спонсор уже удалён")
+    if field == "max_subs":
+        if not re.fullmatch(r"\d{1,9}", v):
+            return await m.answer("❌ Введи целое число")
+        value = int(v)
+    elif field == "reward":
+        value = sp_number(v)
+        if value is None:
+            return await m.answer("❌ Введи число больше нуля")
+    elif field == "url":
+        if not v.startswith(("https://", "http://")):
+            return await m.answer("❌ Ссылка должна начинаться с https://")
+        value = v
+    else:
+        value = norm_chat_id(v)
+        err = await sp_bot_error(m.bot, value)
+        if err:
+            return await m.answer(err)
+    # field берётся только из кнопок выше
+    await run(f"UPDATE tasks SET {field}=? WHERE id=?", (value, tid))
+    if field == "max_subs":
+        done = await sp_count(tid)
+        was_full = t["max_subs"] and done >= t["max_subs"]
+        if was_full and (value == 0 or value > done):
+            await run("UPDATE tasks SET active=1 WHERE id=?", (tid,))
+        await sp_check_limit(m.bot, tid)
+    await state.clear()
+    text, markup = await sp_card(tid)
+    await m.answer("✅ Сохранено\n\n" + text, reply_markup=markup)
 
 # ============================== FASTAPI-ПРИЛОЖЕНИЕ (webhook / cron) ==============================
 import hmac
