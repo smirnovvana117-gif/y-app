@@ -76,9 +76,9 @@ from aiogram.types import (
 #  (Лучше хранить ключи в Environment Variables, а не в коде.)
 # =====================================================================
 FLYER_KEY = "FL-NelisY-SRnApI-zNZkhB-XGGECE"       # Flyer (flyerhubs.com), тип ключа "tasks"
-FLOWLY_KEY = "b3216391cd5b1dd7d43802d3555ef78a"      # Flowly (flowly.guru)
-TGRASS_KEY = "6d6e9e9701e7440a81fe099d360710d5"      # TGrass (tgrass.space)
-PIARFLOW_KEY = "FNDvblihCM-RXnMX1U_UrErt_KuD8ujv"    # PiarFlow (piarflow.com)
+FLOWLY_KEY = "db8f8fab9819a4d3960356e3fdb18a63"      # Flowly (flowly.guru)
+TGRASS_KEY = "cbeb8bcf1bf34662903006c20625d044"      # TGrass (tgrass.space)
+PIARFLOW_KEY = "pHNKdx0Mo8fxoWak79Y94ZfQ7MGWqXto"    # PiarFlow (piarflow.com)
 TRAFSLY_KEY = "at_99ddd0618296db80b905c92ff9adaa8c"     # Trafsly (токен бота at_... из @TrafslyBot)
 TRAFFY_KEY = "pk_live_iipu6bSNFs4PxIq9oF8he6trh8DUzqcL"      # Traffy (ключ pk_live_...)
 ADMIN_IDS = {619112100}  # ID админов через запятую, например {619112100, 123456789}
@@ -1175,11 +1175,59 @@ async def _ext_unsub(bot: Bot, provider: str, uid: int, cond: str, args: tuple) 
     return len(rows)
 
 
+async def _auto_complete(bot: Bot, uid: int, src: str, table: str, row, reward_key: str) -> int:
+    """Засчитывает задание по вебхуку сервиса. Спонсоры окна подписки проверяются кнопкой."""
+    if not row or await fetchone("SELECT 1 FROM gate_items WHERE user_id=? AND src=? AND row_id=?",
+                                 (uid, src, row["id"])):
+        return 0
+    cur = await db.execute(f"UPDATE {table} SET status='done', day=? WHERE id=? AND status='shown'",
+                           (today(), row["id"]))
+    await db.commit()
+    if not cur.rowcount:
+        return 0  # уже засчитано — второй раз не платим
+    reward = await get_setting(reward_key)
+    await after_task_done(bot, uid, reward)
+    try:
+        await bot.send_message(uid, f"{CHECK_E} Задание выполнено!\nПолучено: +{fmt(reward)} {STAR}")
+    except Exception:
+        pass
+    return 1
+
+
+async def handle_tgrass_hook(bot: Bot, p: dict) -> int:
+    uid = int(p["tg_user_id"])
+    status = p.get("status")
+    if status == "unsubscribed":
+        if p.get("reason") != "unsubscribed":
+            return 0  # wrong_lang, from_other_link, fake_subscriber — без штрафа
+        days = int(await get_setting("unsub_days"))
+        cutoff = (datetime.now() - timedelta(days=days)).strftime("%Y-%m-%d")
+        rows = await fetchall(
+            "SELECT g.id, g.link FROM tgrass_tasks g JOIN users u ON u.id=g.user_id "
+            "WHERE g.user_id=? AND g.link=? AND g.status='done' AND g.penalized=0 "
+            f"{REFC} AND g.day>=?", (uid, str(p.get("offer_link")), cutoff))
+        for r in rows:
+            await apply_unsub_penalty(bot, uid, r["link"], "tgrass_tasks", "id=?", (r["id"],))
+        return len(rows)
+    if status is None and p.get("offer_id") is not None:  # задание выполнено
+        row = await fetchone("SELECT * FROM tgrass_tasks WHERE user_id=? AND offer_id=?", (uid, p["offer_id"]))
+        return await _auto_complete(bot, uid, "tgrass", "tgrass_tasks", row, "tgrass_reward")
+    return 0
+
+
 async def handle_provider_hook(bot: Bot, provider: str, p: dict) -> int:
     """Вебхуки об отписках от Flowly / PiarFlow / Trafsly / Traffy. Возвращает число оштрафованных заданий."""
     n = 0
-    if provider == "flowly":
-        if p.get("status") == "unsubscribed":
+    if provider == "tgrass":
+        if "tg_user_id" in p:
+            n += await handle_tgrass_hook(bot, p)
+    elif provider == "flowly":
+        if p.get("status") == "subscribed":
+            uid = int(p["tg_user_id"])
+            row = await fetchone("SELECT * FROM ext_tasks WHERE provider='flowly' AND user_id=? AND link=? "
+                                 "AND status='shown'", (uid, str(p.get("link"))))
+            n += await _auto_complete(bot, uid, "ext", "ext_tasks", row, "flowly_reward")
+        elif p.get("status") == "unsubscribed":
             n += await _ext_unsub(bot, "flowly", int(p["tg_user_id"]), "e.link=?", (str(p.get("link")),))
     elif provider == "piarflow":
         if not p.get("test") and p.get("status") == "unsubscribed":
@@ -1603,12 +1651,14 @@ async def check_piarflow(uid: int, row):
     if code != 200:
         return "wait", ""
     for it in data.get("sponsors") or []:
-        if it.get("link") == row["link"] or len(data.get("sponsors")) == 1:
+        if it.get("link") == row["link"]:
             st = it.get("status")
-            if st in ("subscribed", "not_counted"):
+            if st == "subscribed":
                 return "ok", ""
             if st == "unsubscribed":
                 return "unsub", ""
+            if st == "not_counted":  # PiarFlow за это не платит — пользователю тоже не начисляем
+                return "gone", ""
     return "wait", ""
 
 
@@ -3903,6 +3953,7 @@ async def a_cast_go(c: CallbackQuery, state: FSMContext):
     d = await state.get_data()
     if not d:
         return await c.answer("Сессия устарела", show_alert=True)
+    await c.answer()
     ck = f"{d['chat']}:{d['mid']}"
     ids = [r["id"] for r in await fetchall(
         "SELECT id FROM users WHERE banned=0 AND id NOT IN (SELECT user_id FROM cast_log WHERE ck=?) "
@@ -4396,7 +4447,20 @@ class PathFix:
 
 app.add_middleware(PathFix)
 
+class ResetInputMiddleware(BaseMiddleware):
+    """Кнопка меню или команда отменяет незаконченный ввод (иначе она принималась за введённое значение)."""
+
+    async def __call__(self, handler, event, data):
+        text = event.text or ""
+        menu = (B_EARN, B_TASK, B_WD, B_PROFILE, B_TOP, B_PROMO, B_ADMIN)
+        if data.get("raw_state") and (text in menu or text.startswith("/")):
+            await data["state"].clear()
+            data["raw_state"] = None
+        return await handler(event, data)
+
+
 dp = Dispatcher(storage=TursoStorage())
+dp.message.outer_middleware(ResetInputMiddleware())
 dp.message.middleware(BanMiddleware())
 dp.callback_query.middleware(BanMiddleware())
 dp.message.middleware(GateMiddleware())
@@ -4484,10 +4548,10 @@ async def cron(request: Request):
 
 @app.post("/api/hook/{provider}")
 async def provider_hook(provider: str, request: Request, key: str = ""):
-    """Вебхуки отписок: /api/hook/flowly?key=WEBHOOK_SECRET (так же для piarflow, trafsly и traffy)."""
+    """Вебхуки: /api/hook/flowly?key=WEBHOOK_SECRET (так же для tgrass, piarflow, trafsly и traffy)."""
     if not same(key, WEBHOOK_SECRET):
         raise HTTPException(403, "bad key")
-    if provider not in ("piarflow", "trafsly", "traffy", "flowly"):
+    if provider not in ("piarflow", "trafsly", "traffy", "flowly", "tgrass"):
         raise HTTPException(404, "unknown provider")
     raw = await request.body()
     if provider == "flowly" and FLOWLY_WEBHOOK_SECRET:
@@ -4508,7 +4572,7 @@ async def provider_hook(provider: str, request: Request, key: str = ""):
         raise HTTPException(503, "db busy")
     finally:
         await bot.session.close()
-    return {"ok": True, "penalized": n}
+    return {"ok": True, "processed": n}
 
 
 @app.api_route("/{full_path:path}", methods=["GET", "POST"], include_in_schema=False)
