@@ -3,7 +3,7 @@
 Реферальный бот со звёздами — версия для Vercel (webhook + хранение базы в Redis/Upstash).
 Работает через api/index.py (FastAPI). Локально не запускается (нет polling).
 
-ОКНО ПОДПИСКИ (/start): спонсоры от интеграций (по одному от Flowly → TGrass → PiarFlow → Trafsly,
+ОКНО ПОДПИСКИ (/start): спонсоры от интеграций (по одному от Flowly → TGrass → PiarFlow,
 сколько — настраивается: Админ-панель → 📌 Каналы в окне подписки, по умолчанию 3)
 + ТВОИ КАНАЛЫ (сколько угодно, добавляются и удаляются через админ-панель).
 Твои каналы проверяются через get_chat_member и входят в систему штрафов за отписку
@@ -75,11 +75,11 @@ from aiogram.types import (
 #  Если оставить пустым — ключ возьмётся из переменных окружения Vercel.
 #  (Лучше хранить ключи в Environment Variables, а не в коде.)
 # =====================================================================
-FLYER_KEY = "FL-NelisY-SRnApI-zNZkhB-XGGECE"       # Flyer (flyerhubs.com), тип ключа "tasks"
+FLYER_KEY = "FL-FavtRe-anVwAf-bJElIC-Notvln"       # Flyer (flyerhubs.com), тип ключа "tasks"
 FLOWLY_KEY = "db8f8fab9819a4d3960356e3fdb18a63"      # Flowly (flowly.guru)
 TGRASS_KEY = "cbeb8bcf1bf34662903006c20625d044"      # TGrass (tgrass.space)
 PIARFLOW_KEY = "pHNKdx0Mo8fxoWak79Y94ZfQ7MGWqXto"    # PiarFlow (piarflow.com)
-TRAFSLY_KEY = "at_99ddd0618296db80b905c92ff9adaa8c"     # Trafsly (токен бота at_... из @TrafslyBot)
+TRAFSLY_KEY = "at_6565f28f2dae10f48ff74133cfdd430e"     # Trafsly (токен бота at_... из @TrafslyBot)
 TRAFFY_KEY = "pk_live_iipu6bSNFs4PxIq9oF8he6trh8DUzqcL"      # Traffy (ключ pk_live_...)
 ADMIN_IDS = {619112100}  # ID админов через запятую, например {619112100, 123456789}
 
@@ -587,7 +587,7 @@ REQUIRED_COLUMNS = {
     },
     "flyer_tasks": {"from_gate": "INTEGER DEFAULT 0", "penalized": "INTEGER DEFAULT 0", "checked_at": "TEXT"},
     "tgrass_tasks": {"from_gate": "INTEGER DEFAULT 0", "penalized": "INTEGER DEFAULT 0", "checked_at": "TEXT"},
-    "ext_tasks": {"from_gate": "INTEGER DEFAULT 0", "penalized": "INTEGER DEFAULT 0", "checked_at": "TEXT"},
+    "ext_tasks": {"extra": "TEXT", "from_gate": "INTEGER DEFAULT 0", "penalized": "INTEGER DEFAULT 0", "checked_at": "TEXT"},
     "tasks": {"kind": "TEXT", "url": "TEXT", "chat_id": "TEXT", "reward": "REAL",
               "active": "INTEGER DEFAULT 1", "gate": "INTEGER DEFAULT 0"},
     "user_tasks": {"from_gate": "INTEGER DEFAULT 0", "status": "TEXT", "day": "TEXT", "penalized": "INTEGER DEFAULT 0"},
@@ -1227,6 +1227,18 @@ async def handle_provider_hook(bot: Bot, provider: str, p: dict) -> int:
     if provider == "tgrass":
         if "tg_user_id" in p:
             n += await handle_tgrass_hook(bot, p)
+    elif provider == "flyer":
+        data = p.get("data") or {}
+        if p.get("type") == "new_status" and data.get("status") == "abort":
+            days = int(await get_setting("unsub_days"))
+            cutoff = (datetime.now() - timedelta(days=days)).strftime("%Y-%m-%d")
+            rows = await fetchall(
+                "SELECT f.id, f.url FROM flyer_tasks f JOIN users u ON u.id=f.user_id "
+                "WHERE f.user_id=? AND f.signature=? AND f.status='done' AND f.penalized=0 "
+                f"{REFC} AND f.day>=?", (int(data["user_id"]), str(data.get("signature")), cutoff))
+            for r in rows:
+                await apply_unsub_penalty(bot, int(data["user_id"]), r["url"], "flyer_tasks", "id=?", (r["id"],))
+            n += len(rows)
     elif provider == "flowly":
         if p.get("status") == "subscribed":
             uid = int(p["tg_user_id"])
@@ -1597,6 +1609,10 @@ async def next_trafsly(tgu):
         row = await ext_get_or_create(tgu.id, "trafsly", sp["ads_id"], sp["link"],
                                       sp.get("type") or guess_kind(sp["link"]))
         if row:
+            extra = {k: sp[k] for k in ("source", "provider_pool") if sp.get(k)}
+            if extra:
+                await run("UPDATE ext_tasks SET extra=? WHERE id=?", (json.dumps(extra), row["id"]))
+                row = await fetchone("SELECT * FROM ext_tasks WHERE id=?", (row["id"],))
             return row
     return None
 
@@ -1605,7 +1621,7 @@ async def check_trafsly(uid: int, row):
     ads_id = row["ext_id"]
     ads_id = int(ads_id) if ads_id.isdigit() else ads_id
     code, data = await ext_post(f"{TRAFSLY_URL}/confirm-subscription", _trafsly_headers(),
-                                {"user_id": uid, "ads_id": ads_id})
+                                {"user_id": uid, "ads_id": ads_id, **json.loads(row["extra"] or "{}")})
     if code != 200:
         return "wait", ""
     if data.get("subscribed"):
@@ -1615,7 +1631,7 @@ async def check_trafsly(uid: int, row):
         return "unsub", ""
     if msg == "Subscription not verified":
         return "no", ""
-    if msg in ("Sponsor was not shown", "Not subscribed, request get-sponsors again"):
+    if msg.startswith("Ambiguous") or msg in ("Sponsor was not shown", "Not subscribed, request get-sponsors again"):
         return "refresh", ""
     if msg == "Too many confirmation attempts":
         return "wait", ""
@@ -1763,7 +1779,7 @@ def ext_task_kb(et) -> InlineKeyboardMarkup:
 
 # ============================== ОБЯЗАТЕЛЬНАЯ ПОДПИСКА (окно при /start) ==============================
 GATE_MAX = 4                 # запасное значение; реальное — настройка gate_max (админ-панель)
-GATE_PER_PROVIDER = 1        # сначала берём по 1 спонсору от каждого сервиса (Flowly → TGrass → PiarFlow → Trafsly)
+GATE_PER_PROVIDER = 1        # сначала берём по 1 спонсору от каждого сервиса (Flowly → TGrass → PiarFlow)
 GATE_PAYS_REWARD = False     # True — платить обычную награду за каждое задание из окна подписки
 GATE_TEXT = ('🤖 Для использования бота подпишись на каналы ниже\n\n'
              '🔻 После подписки нажимай на кнопку "Проверить подписку"')
@@ -1942,15 +1958,15 @@ async def g_trafsly(tgu, lang, n):
     return out
 
 
-# Окно подписки (/start): Flowly → TGrass → PiarFlow → Trafsly, именно в таком порядке.
+# Окно подписки (/start): Flowly → TGrass → PiarFlow, именно в таком порядке.
 # (g_flyer и g_traffy остаются в коде — они используются в разделе «Задание» через TASK_ORDER
 # и как запасные для аккаунтов с выбором числа спонсоров.)
-GATE_PROVIDERS = (g_flowly, g_tgrass, g_piarflow, g_trafsly)
+GATE_PROVIDERS = (g_flowly, g_tgrass, g_piarflow)  # Flyer и Trafsly — только в заданиях
 
 
 async def gate_collect(tgu, lang, limit: int = GATE_MAX, extra: bool = False):
     """Набирает до `limit` спонсоров: сначала по GATE_PER_PROVIDER от каждого сервиса по порядку
-    Flowly → TGrass → PiarFlow → Trafsly; если какой-то сервис ничего не дал — добираем из остальных.
+    Flowly → TGrass → PiarFlow; если какой-то сервис ничего не дал — добираем из остальных.
     extra=True (аккаунты с выбором числа спонсоров) — в конце ещё Flyer и Traffy."""
     items, links = [], set()
     empty = set()  # сервисы, которые ничего не дали (пусто или ошибка) — второй раз их не опрашиваем
@@ -1985,7 +2001,7 @@ async def gate_collect(tgu, lang, limit: int = GATE_MAX, extra: bool = False):
                 break
             await take(fn, limit)
     if extra and len(items) < limit:         # проход 3 (для аккаунтов с выбором): Flyer и Traffy
-        for fn in (g_flyer, g_traffy):
+        for fn in (g_traffy,):
             if len(items) >= limit:
                 break
             await take(fn, limit)
@@ -3302,7 +3318,7 @@ async def tasks_view():
     n_gate = (await fetchone("SELECT COUNT(*) c FROM tasks WHERE gate=1"))["c"]
     own_state = f"{n_gate} шт. (управление: Админ-панель → 📌 Каналы в окне подписки)"
     text = "📋 <b>Задания</b>\n\n" + (f"Всего своих: {len(rows)}. Нажми на задание, чтобы управлять 👇" if rows else "Своих заданий пока нет.") + \
-        "\n\n<b>Окно подписки (/start):</b> Flowly → TGrass → PiarFlow → Trafsly + твои каналы" + \
+        "\n\n<b>Окно подписки (/start):</b> Flowly → TGrass → PiarFlow + твои каналы" + \
         f"\n📌 Твои каналы в окне подписки: {own_state}" + \
         "\n<b>Раздел «💎 Задание»:</b> Flyer → Flowly → Traffy → TGrass → PiarFlow → Trafsly → свои задания" + \
         f"\n🛰 Flyer: {'подключён ✅' if FLYER_KEY else 'не подключён (нет FLYER_KEY)'}" + \
@@ -4130,7 +4146,7 @@ async def a_set_value(m: Message, state: FSMContext):
 # ============================== МОИ СПОНСОРЫ (с лимитом подписок) ==============================
 # Вставить целиком ПЕРЕД заголовком «FASTAPI-ПРИЛОЖЕНИЕ». Остальной код не меняется.
 REQUIRED_COLUMNS["tasks"]["max_subs"] = "INTEGER DEFAULT 0"   # 0 = без лимита
-SCHEMA_V = "12"   # чтобы новые колонки добавились в существующую базу
+SCHEMA_V = "13"   # чтобы новые колонки добавились в существующую базу
 
 
 class SpSt(StatesGroup):
@@ -4614,7 +4630,7 @@ async def provider_hook(provider: str, request: Request, key: str = ""):
     """Вебхуки: /api/hook/flowly?key=WEBHOOK_SECRET (так же для tgrass, piarflow, trafsly и traffy)."""
     if not same(key, WEBHOOK_SECRET):
         raise HTTPException(403, "bad key")
-    if provider not in ("piarflow", "trafsly", "traffy", "flowly", "tgrass"):
+    if provider not in ("piarflow", "trafsly", "traffy", "flowly", "tgrass", "flyer"):
         raise HTTPException(404, "unknown provider")
     raw = await request.body()
     if provider == "flowly" and FLOWLY_WEBHOOK_SECRET:
@@ -4635,7 +4651,7 @@ async def provider_hook(provider: str, request: Request, key: str = ""):
         raise HTTPException(503, "db busy")
     finally:
         await bot.session.close()
-    return {"ok": True, "processed": n}
+    return {"ok": True, "status": True, "processed": n}  # "status" ждёт Flyer
 
 
 @app.api_route("/{full_path:path}", methods=["GET", "POST"], include_in_schema=False)
