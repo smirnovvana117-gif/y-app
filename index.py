@@ -2941,8 +2941,23 @@ async def a_stats(c: CallbackQuery, state: FSMContext):
     tasks = await one("SELECT COUNT(*) FROM tasks WHERE active=1 AND COALESCE(gate,0)=0")
     gates = await one("SELECT COUNT(*) FROM tasks WHERE active=1 AND gate=1")
     promos = await one("SELECT COUNT(*) FROM promos")
+    # после сброса показываем только то, что добавилось с того момента (данные не удаляются)
+    row = await fetchone("SELECT value FROM settings WHERE key='stats_base'")
+    base = json.loads(row["value"]) if row else {}
+
+    def since(name, value):
+        if name in ("new_today", "done_today") and base.get("at", "")[:10] != d:
+            return value
+        return max(0, value - base.get(name, 0))
+
+    raw = dict(total=total, new_today=new_today, refs=refs, refs_paid=refs_paid, done=done,
+               done_today=done_today, fl=fl, tg=tg, fw=fw, wd_ok=wd_ok, wd_no=wd_no, wd_sum=wd_sum)
+    total, new_today, refs, refs_paid, done, done_today, fl, tg, fw, wd_ok, wd_no, wd_sum = (
+        since(k, v) for k, v in raw.items())
+    _STATS_RAW.update(raw)
+    head = f"<i>Считается с {base['at'][:16]} · всего в базе: {raw['total']}</i>\n\n" if base else ""
     text = (
-        "📊 <b>Статистика</b>\n\n"
+        "📊 <b>Статистика</b>\n\n" + head +
         f"👥 Пользователей: <b>{total}</b> (сегодня +{new_today})\n"
         f"🔗 Пришло по рефералкам: <b>{refs}</b> (награда выдана: {refs_paid})\n\n"
         f"📋 Активных заданий: <b>{tasks}</b> · 📌 каналов в окне подписки: <b>{gates}</b>\n"
@@ -2952,8 +2967,47 @@ async def a_stats(c: CallbackQuery, state: FSMContext):
         f"📥 Заявки: ожидают <b>{wd_p}</b> · выплачено <b>{wd_ok}</b> · отклонено <b>{wd_no}</b>\n"
         f"🎁 Выплачено всего: <b>{fmt(wd_sum)}</b> ⭐"
     )
-    await edit(c, text, kb([btn("🔄 Обновить", cb="a:stats", style="success")], A_BACK))
+    rows = [[btn("🔄 Обновить", cb="a:stats", style="success")],
+            [btn("🧹 Сбросить статистику", cb="a:stats_ask", style="danger")]]
+    if base:
+        rows.append([btn("↩️ Показать за всё время", cb="a:stats_undo")])
+    await edit(c, text, kb(*rows, A_BACK))
+    try:
+        await c.answer()
+    except TelegramBadRequest:
+        pass
+
+
+_STATS_RAW = {}
+
+
+@admin.callback_query(F.data == "a:stats_ask")
+async def a_stats_ask(c: CallbackQuery):
+    await edit(c, "🧹 <b>Сбросить статистику?</b>\n\nСчётчики начнутся с нуля. Пользователи, балансы, "
+                  "рефералы и заявки останутся.",
+               kb([btn("✅ Да, сбросить", cb="a:stats_reset", style="danger"),
+                   btn("✖️ Нет", cb="a:stats", style="primary")]))
     await c.answer()
+
+
+@admin.callback_query(F.data == "a:stats_reset")
+async def a_stats_reset(c: CallbackQuery, state: FSMContext):
+    await a_stats_save(c, state)
+
+
+async def a_stats_save(c: CallbackQuery, state: FSMContext):
+    # сначала пересчитываем текущие значения, затем запоминаем их как точку отсчёта
+    await run("DELETE FROM settings WHERE key='stats_base'")
+    await a_stats(c, state)
+    await run("INSERT OR REPLACE INTO settings(key,value) VALUES('stats_base',?)",
+              (json.dumps({**_STATS_RAW, "at": now()}),))
+    await a_stats(c, state)
+
+
+@admin.callback_query(F.data == "a:stats_undo")
+async def a_stats_undo(c: CallbackQuery, state: FSMContext):
+    await run("DELETE FROM settings WHERE key='stats_base'")
+    await a_stats(c, state)
 
 
 # ---------- Импорт пользователей (чтобы рассылка дошла до всех) ----------
