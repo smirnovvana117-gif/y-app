@@ -167,7 +167,8 @@ DEFAULT_SETTINGS = {
     "trafsly_reward": "0.25",  # награда за одно задание Trafsly
     "piarflow_reward": "0.25",  # награда за одно задание PiarFlow
     "traffy_reward": "0.25",  # награда за одно задание Traffy
-    "unsub_penalty": "5",     # штраф за отписку от канала спонсора
+    "unsub_penalty": "3",     # штраф за отписку от спонсора из окна /start
+    "unsub_penalty_task": "0.5",  # штраф за отписку от канала из заданий
     "unsub_days": "3",        # сколько дней после выполнения задания следим за отпиской
     "gate_max": "3",          # сколько спонсоров от интеграций показывать в окне подписки
 }
@@ -548,6 +549,9 @@ async def init_db():
         await db.execute("UPDATE users SET gate_ok=0")
         await db.execute("DELETE FROM gate_items")
         await db.execute("INSERT OR REPLACE INTO settings(key,value) VALUES('gate_reset','1')")
+    if not await fetchone("SELECT 1 FROM settings WHERE key='penalty_split'"):
+        await db.execute("INSERT OR REPLACE INTO settings(key,value) VALUES('unsub_penalty','3')")
+        await db.execute("INSERT OR REPLACE INTO settings(key,value) VALUES('penalty_split','1')")
     # «живые» выполненные задания (без отписки)
     await db.executescript("""
     DROP VIEW IF EXISTS done_valid;
@@ -569,6 +573,7 @@ async def init_db():
 
 # Нужные колонки: если bot.db создан старой версией/другим ботом — недостающие добавятся сами
 REQUIRED_COLUMNS = {
+    # from_gate=1 — подписка из окна /start (другой размер штрафа)
     "users": {
         "username": "TEXT", "full_name": "TEXT", "ref_code": "TEXT", "referrer_id": "INTEGER",
         "balance": "REAL DEFAULT 0", "earned": "REAL DEFAULT 0", "withdrawn": "REAL DEFAULT 0",
@@ -580,12 +585,12 @@ REQUIRED_COLUMNS = {
         "ref_tasks_custom": "INTEGER",   # порог спонсоров для рефералов ЭТОГО пользователя
         "gate_custom": "INTEGER",        # сколько спонсоров в окне подписки видит ЭТОТ пользователь
     },
-    "flyer_tasks": {"penalized": "INTEGER DEFAULT 0", "checked_at": "TEXT"},
-    "tgrass_tasks": {"penalized": "INTEGER DEFAULT 0", "checked_at": "TEXT"},
-    "ext_tasks": {"penalized": "INTEGER DEFAULT 0", "checked_at": "TEXT"},
+    "flyer_tasks": {"from_gate": "INTEGER DEFAULT 0", "penalized": "INTEGER DEFAULT 0", "checked_at": "TEXT"},
+    "tgrass_tasks": {"from_gate": "INTEGER DEFAULT 0", "penalized": "INTEGER DEFAULT 0", "checked_at": "TEXT"},
+    "ext_tasks": {"from_gate": "INTEGER DEFAULT 0", "penalized": "INTEGER DEFAULT 0", "checked_at": "TEXT"},
     "tasks": {"kind": "TEXT", "url": "TEXT", "chat_id": "TEXT", "reward": "REAL",
               "active": "INTEGER DEFAULT 1", "gate": "INTEGER DEFAULT 0"},
-    "user_tasks": {"status": "TEXT", "day": "TEXT", "penalized": "INTEGER DEFAULT 0"},
+    "user_tasks": {"from_gate": "INTEGER DEFAULT 0", "status": "TEXT", "day": "TEXT", "penalized": "INTEGER DEFAULT 0"},
     "promos": {"reward": "REAL", "max_uses": "INTEGER DEFAULT 0", "uses": "INTEGER DEFAULT 0"},
     "withdrawals": {"user_id": "INTEGER", "recipient": "TEXT", "amount": "INTEGER", "gift": "TEXT",
                     "status": "TEXT DEFAULT 'pending'", "created_at": "TEXT"},
@@ -993,7 +998,8 @@ async def apply_unsub_penalty(bot: Bot, uid: int, link: str, table: str, where: 
     logging.info("unsub penalty: user=%s link=%s table=%s referrer=%s paid=%s",
                  uid, link, table, u["referrer_id"], u["ref_paid"])
     # штраф самому пользователю
-    pen = await get_setting("unsub_penalty")
+    mark = await fetchone(f"SELECT from_gate FROM {table} WHERE {where}", args)
+    pen = await get_setting("unsub_penalty" if mark and mark["from_gate"] else "unsub_penalty_task")
     if PENALTY_ALLOW_NEGATIVE:
         await db.execute("UPDATE users SET balance=balance-? WHERE id=?", (pen, uid))
     else:
@@ -2062,12 +2068,12 @@ async def gate_mark(src: str, row, status: str, uid: int = None) -> int:
     if src == "own":
         # выполненное задание-канал попадает в user_tasks -> работает система штрафов за отписку
         cur = await db.execute(
-            "INSERT INTO user_tasks(user_id,task_id,status,day) VALUES(?,?,?,?) "
-            "ON CONFLICT(user_id,task_id) DO UPDATE SET status=excluded.status, day=excluded.day "
+            "INSERT INTO user_tasks(user_id,task_id,status,day,from_gate) VALUES(?,?,?,?,1) "
+            "ON CONFLICT(user_id,task_id) DO UPDATE SET status=excluded.status, day=excluded.day, from_gate=1 "
             "WHERE user_tasks.status!='done'", (uid, row["id"], status, today()))
         await db.commit()
         return cur.rowcount
-    cur = await db.execute(f"UPDATE {GATE_TABLES[src]} SET status=?, day=? WHERE id=? AND status='shown'",
+    cur = await db.execute(f"UPDATE {GATE_TABLES[src]} SET status=?, day=?, from_gate=1 WHERE id=? AND status='shown'",
                            (status, today(), row["id"]))
     await db.commit()
     return cur.rowcount
@@ -3992,6 +3998,7 @@ async def a_cast_go(c: CallbackQuery, state: FSMContext):
 async def settings_view():
     rr, rt = await get_setting("ref_reward"), int(await get_setting("ref_tasks"))
     pen = await get_setting("unsub_penalty")
+    pen_task = await get_setting("unsub_penalty_task")
     fr = await get_setting("flyer_reward")
     gr = await get_setting("tgrass_reward")
     gm = int(await get_setting("gate_max"))
@@ -4000,7 +4007,7 @@ async def settings_view():
             f"💰 Награда за реферала: <b>{fmt(rr)}</b> ⭐\n"
             f"🎯 Порог спонсоров для награды: <b>{rt}</b> (меньше — награды нет)\n"
             f"🔢 Спонсоров от интеграций в окне подписки: <b>{gm}</b>\n"
-            f"😡 Штраф за отписку: <b>{fmt(pen)}</b> ⭐\n"
+            f"😡 Штраф за отписку: спонсор <b>{fmt(pen)}</b> ⭐ · задание <b>{fmt(pen_task)}</b> ⭐\n"
             f"🛰 Flyer: <b>{fmt(fr)}</b> ⭐ · 🌿 TGrass: <b>{fmt(gr)}</b> ⭐\n"
             f"📡 Flowly: <b>{fmt(xr['flowly'])}</b> ⭐ · Traffy: <b>{fmt(xr['traffy'])}</b> ⭐ · "
             f"PiarFlow: <b>{fmt(xr['piarflow'])}</b> ⭐ · Trafsly: <b>{fmt(xr['trafsly'])}</b> ⭐\n\n"
@@ -4008,7 +4015,8 @@ async def settings_view():
             f"👥 Пользователи → карточка пользователя.</i>")
     return text, kb([btn("💰 Награда за реферала", cb="a:set:ref_reward", style="primary")],
                     [btn("🎯 Порог спонсоров для награды", cb="a:set:ref_tasks", style="primary")],
-                    [btn("😡 Штраф за отписку", cb="a:set:unsub_penalty", style="danger")],
+                    [btn("😡 Штраф: спонсор", cb="a:set:unsub_penalty", style="danger"),
+                     btn("😡 Штраф: задание", cb="a:set:unsub_penalty_task", style="danger")],
                     [btn("🛰 Flyer", cb="a:set:flyer_reward", style="success"),
                      btn("🌿 TGrass", cb="a:set:tgrass_reward", style="success"),
                      btn("📡 Flowly", cb="a:set:flowly_reward", style="success")],
@@ -4035,7 +4043,8 @@ async def a_set_key(c: CallbackQuery, state: FSMContext):
     label = {"ref_reward": "награду за реферала (⭐)",
              "ref_tasks": "порог: сколько спонсоров должен выполнить реферал (шт.)",
              "ref_min": "минимум спонсоров, при котором платим (шт.)",
-             "unsub_penalty": "штраф за отписку (⭐)",
+             "unsub_penalty": "штраф за отписку от спонсора (⭐)",
+             "unsub_penalty_task": "штраф за отписку от задания (⭐)",
              "flyer_reward": "награду за задание Flyer (⭐)",
              "flowly_reward": "награду за задание Flowly (⭐)",
              "tgrass_reward": "награду за задание TGrass (⭐)",
@@ -4067,7 +4076,7 @@ async def a_set_value(m: Message, state: FSMContext):
 # ============================== МОИ СПОНСОРЫ (с лимитом подписок) ==============================
 # Вставить целиком ПЕРЕД заголовком «FASTAPI-ПРИЛОЖЕНИЕ». Остальной код не меняется.
 REQUIRED_COLUMNS["tasks"]["max_subs"] = "INTEGER DEFAULT 0"   # 0 = без лимита
-SCHEMA_V = "11"   # чтобы новая колонка добавилась в существующую базу
+SCHEMA_V = "12"   # чтобы новые колонки добавились в существующую базу
 
 
 class SpSt(StatesGroup):
