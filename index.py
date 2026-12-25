@@ -584,6 +584,7 @@ REQUIRED_COLUMNS = {
         "ref_penalized": "INTEGER DEFAULT 0", "fresh": "INTEGER DEFAULT 0",
         "ref_reward_custom": "REAL", "ref_paid_amount": "REAL DEFAULT 0", "gate_ok": "INTEGER DEFAULT 0",
         "gate_n": "INTEGER DEFAULT 0",
+        "gate_fail": "INTEGER DEFAULT 0",  # неудачные нажатия «Проверить подписку»
         # индивидуальные настройки (NULL = действует общая настройка)
         "ref_tasks_custom": "INTEGER",   # порог спонсоров для рефералов ЭТОГО пользователя
         "gate_custom": "INTEGER",        # сколько спонсоров в окне подписки видит ЭТОТ пользователь
@@ -1832,6 +1833,7 @@ def ext_task_kb(et) -> InlineKeyboardMarkup:
 # ============================== ОБЯЗАТЕЛЬНАЯ ПОДПИСКА (окно при /start) ==============================
 GATE_MAX = 4                 # запасное значение; реальное — настройка gate_max (админ-панель)
 GATE_PER_PROVIDER = 1        # сначала берём по 1 спонсору от каждого сервиса (Flowly → TGrass → PiarFlow)
+GATE_SKIP_AFTER = 3          # после стольких неудачных проверок спонсоры сервисов пропускаются
 GATE_PAYS_REWARD = False     # True — платить обычную награду за каждое задание из окна подписки
 GATE_TEXT = ('🤖 Для использования бота подпишись на каналы ниже\n\n'
              '🔻 После подписки нажимай на кнопку "Проверить подписку"')
@@ -2635,12 +2637,23 @@ async def gate_check(c: CallbackQuery):
             is_test = src == "ext" and r["provider"] == "test"
             if await gate_mark(src, r, "done", uid) and GATE_PAYS_REWARD and src != "own" and not is_test:
                 await credit(uid, await get_setting(gate_reward_key(src, r)))
-        elif st == "gone":
-            if src != "own":
+        elif st in ("gone", "wait"):
+            # задание пропало или сервис не отвечает — пользователь не виноват, не держим его
+            if src == "own":
+                await db.execute("DELETE FROM gate_items WHERE user_id=? AND src='own' AND row_id=?", (uid, r["id"]))
+            else:
                 await gate_mark(src, r, "skip", uid)
         elif st == "no":
             no += 1
     remaining = await gate_pending(uid)
+    if any(src != "own" for src, _ in remaining):
+        await db.execute("UPDATE users SET gate_fail=COALESCE(gate_fail,0)+1 WHERE id=?", (uid,))
+        if (await get_user(uid))["gate_fail"] >= GATE_SKIP_AFTER:
+            # спонсор не засчитывается несколько раз подряд — пропускаем его (в счёт реферала он не идёт)
+            for src, r in remaining:
+                if src != "own":
+                    await gate_mark(src, r, "skip", uid)
+            remaining = await gate_pending(uid)
     if remaining:
         await c.answer("❌ Ты подписался не на все каналы. Подпишись и нажми «Проверить подписку» ещё раз"
                        if no else "⚠️ Не удалось проверить подписку, попробуй через минуту", show_alert=True)
@@ -2649,7 +2662,7 @@ async def gate_check(c: CallbackQuery):
         except TelegramBadRequest:
             pass
         return
-    await db.execute("UPDATE users SET gate_ok=1 WHERE id=?", (uid,))
+    await db.execute("UPDATE users SET gate_ok=1, gate_fail=0 WHERE id=?", (uid,))
     await db.execute("DELETE FROM gate_items WHERE user_id=?", (uid,))
     await db.commit()
     await try_pay_referrer(c.bot, uid)   # награда только после прохождения всего окна подписки
@@ -4211,7 +4224,7 @@ async def a_set_value(m: Message, state: FSMContext):
 # ============================== МОИ СПОНСОРЫ (с лимитом подписок) ==============================
 # Вставить целиком ПЕРЕД заголовком «FASTAPI-ПРИЛОЖЕНИЕ». Остальной код не меняется.
 REQUIRED_COLUMNS["tasks"]["max_subs"] = "INTEGER DEFAULT 0"   # 0 = без лимита
-SCHEMA_V = "14"   # чтобы новые колонки добавились в существующую базу
+SCHEMA_V = "15"   # чтобы новые колонки добавились в существующую базу
 
 
 class SpSt(StatesGroup):
