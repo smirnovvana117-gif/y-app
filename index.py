@@ -136,6 +136,8 @@ TGRASS_KEY = TGRASS_KEY.strip() or key("TGRASS_KEY")
 PIARFLOW_KEY = PIARFLOW_KEY.strip() or key("PIARFLOW_KEY")
 TRAFSLY_KEY = TRAFSLY_KEY.strip() or key("TRAFSLY_KEY")
 TRAFFY_KEY = TRAFFY_KEY.strip() or key("TRAFFY_KEY")
+MGRAM_KEY = "6ce636a305e460ff462a6f0e9c1cdaedabdcd779901cfb3ea556d821b43066e6" or key("MGRAM_KEY")
+MGRAM_URL = "https://api.mgram.biz"
 OWN_CHANNEL_URL = OWN_CHANNEL_URL.strip() or key("OWN_CHANNEL_URL")
 OWN_CHANNEL_ID = norm_chat_id(OWN_CHANNEL_ID.strip() or key("OWN_CHANNEL_ID"))
 ADMIN_IDS = set(ADMIN_IDS) | {int(x) for x in os.getenv("ADMIN_IDS", "").split(",") if x.strip()}
@@ -166,6 +168,7 @@ DEFAULT_SETTINGS = {
     "tgrass_reward": "0.25",  # награда пользователю за одно задание от TGrass
     "trafsly_reward": "0.25",  # награда за одно задание Trafsly
     "piarflow_reward": "0.25",  # награда за одно задание PiarFlow
+    "mgram_reward": "0.25",   # награда за одно задание MGRAM
     "traffy_reward": "0.25",  # награда за одно задание Traffy
     "unsub_penalty": "3",     # штраф за отписку от спонсора из окна /start
     "unsub_penalty_task": "0.5",  # штраф за отписку от канала из заданий
@@ -814,7 +817,7 @@ async def next_task(uid: int):
 
 # Раздел «💎 Задание»: сервисы опрашиваются СТРОГО в этом порядке (потом — свои задания админа).
 # В окне подписки (/start) порядок свой — см. GATE_PROVIDERS ниже.
-TASK_ORDER = ("flyer", "flowly", "traffy", "tgrass", "piarflow", "trafsly")
+TASK_ORDER = ("flyer", "flowly", "traffy", "tgrass", "piarflow", "trafsly", "mgram")
 
 
 async def next_section_task(tgu, uid: int, lang: str = None):
@@ -1227,6 +1230,10 @@ async def handle_provider_hook(bot: Bot, provider: str, p: dict) -> int:
     if provider == "tgrass":
         if "tg_user_id" in p:
             n += await handle_tgrass_hook(bot, p)
+    elif provider == "mgram":
+        if p.get("event") == "task.refunded":
+            task = p.get("task") or {}
+            n += await _ext_unsub(bot, "mgram", int(p["user_id"]), "e.ext_id=?", (str(task.get("id")),))
     elif provider == "flyer":
         data = p.get("data") or {}
         if p.get("type") == "new_status" and data.get("status") == "abort":
@@ -1494,7 +1501,7 @@ def tgrass_task_kb(gt) -> InlineKeyboardMarkup:
 
 
 # ======= FLOWLY / TRAFSLY / PIARFLOW / TRAFFY (общая таблица ext_tasks) =======
-EXT_NAMES = {"flowly": "Flowly", "trafsly": "Trafsly", "piarflow": "PiarFlow", "traffy": "Traffy"}
+EXT_NAMES = {"mgram": "MGRAM", "flowly": "Flowly", "trafsly": "Trafsly", "piarflow": "PiarFlow", "traffy": "Traffy"}
 
 
 async def ext_post(url: str, headers: dict, payload: dict):
@@ -1684,6 +1691,51 @@ async def check_piarflow(uid: int, row):
     return "wait", ""
 
 
+# ---------- MGRAM ----------
+def _mgram_headers():
+    return {"Authorization": f"Bearer {MGRAM_KEY}", "Content-Type": "application/json"}
+
+
+async def mgram_tasks(tgu) -> list:
+    """Невыполненные задания MGRAM. Сервис отвечает только по тем, кто писал боту в последние 10 минут."""
+    if not MGRAM_KEY or tgu is None:
+        return []
+    payload = {"user_id": tgu.id, "language_code": tgu.language_code or "ru",
+               "first_name": tgu.first_name or ""}
+    if tgu.username:
+        payload["username"] = tgu.username
+    code, data = await ext_post(f"{MGRAM_URL}/tasks", _mgram_headers(), payload)
+    if code != 200 or not data.get("ok"):
+        logging.info("mgram tasks: %s %s", code, data)
+        return []
+    return [t for t in (data.get("data") or {}).get("tasks") or []
+            if t.get("status") == "pending" and t.get("link") and t.get("id") is not None]
+
+
+def mgram_kind(t: dict) -> str:
+    return {"channel": "channel", "chat": "channel", "bot": "bot", "miniapp": "bot"}.get(t.get("type"), "resource")
+
+
+async def next_mgram(tgu):
+    for t in await mgram_tasks(tgu):
+        row = await ext_get_or_create(tgu.id, "mgram", t["id"], t["link"], mgram_kind(t))
+        if row:
+            return row
+    return None
+
+
+async def check_mgram(uid: int, row):
+    code, data = await ext_post(f"{MGRAM_URL}/tasks/check", _mgram_headers(),
+                                {"user_id": uid, "task_ids": [int(row["ext_id"])]})
+    if code != 200 or not data.get("ok"):
+        return "wait", ""
+    for t in (data.get("data") or {}).get("tasks") or []:
+        if str(t.get("id")) == str(row["ext_id"]):
+            return {"completed": "ok", "pending": "no", "refunded": "unsub",
+                    "expired": "gone", "unavailable": "gone"}.get(t.get("status"), "wait"), ""
+    return "wait", ""
+
+
 # ---------- Traffy ----------
 def _traffy_headers():
     return {"x-publisher-api-key": TRAFFY_KEY, "Content-Type": "application/json"}
@@ -1739,8 +1791,8 @@ async def check_test(uid: int, row):
     return "ok", ""
 
 
-EXT_NEXT = {"flowly": next_flowly, "traffy": next_traffy, "piarflow": next_piarflow, "trafsly": next_trafsly}
-EXT_CHECK = {"flowly": check_flowly, "trafsly": check_trafsly, "piarflow": check_piarflow, "traffy": check_traffy,
+EXT_NEXT = {"mgram": next_mgram, "flowly": next_flowly, "traffy": next_traffy, "piarflow": next_piarflow, "trafsly": next_trafsly}
+EXT_CHECK = {"mgram": check_mgram, "flowly": check_flowly, "trafsly": check_trafsly, "piarflow": check_piarflow, "traffy": check_traffy,
              "test": check_test}
 
 
@@ -1961,7 +2013,18 @@ async def g_trafsly(tgu, lang, n):
 # Окно подписки (/start): Flowly → TGrass → PiarFlow, именно в таком порядке.
 # (g_flyer и g_traffy остаются в коде — они используются в разделе «Задание» через TASK_ORDER
 # и как запасные для аккаунтов с выбором числа спонсоров.)
-GATE_PROVIDERS = (g_flowly, g_tgrass, g_piarflow)  # Flyer и Trafsly — только в заданиях
+async def g_mgram(tgu, lang, n):
+    out = []
+    for t in await mgram_tasks(tgu):
+        if len(out) >= n:
+            break
+        row = await ext_get_or_create(tgu.id, "mgram", t["id"], t["link"], mgram_kind(t))
+        if row:
+            out.append(("ext", row))
+    return out
+
+
+GATE_PROVIDERS = (g_flowly, g_tgrass, g_piarflow, g_mgram)  # Flyer и Trafsly — только в заданиях
 
 
 async def gate_collect(tgu, lang, limit: int = GATE_MAX, extra: bool = False):
@@ -3318,9 +3381,9 @@ async def tasks_view():
     n_gate = (await fetchone("SELECT COUNT(*) c FROM tasks WHERE gate=1"))["c"]
     own_state = f"{n_gate} шт. (управление: Админ-панель → 📌 Каналы в окне подписки)"
     text = "📋 <b>Задания</b>\n\n" + (f"Всего своих: {len(rows)}. Нажми на задание, чтобы управлять 👇" if rows else "Своих заданий пока нет.") + \
-        "\n\n<b>Окно подписки (/start):</b> Flowly → TGrass → PiarFlow + твои каналы" + \
+        "\n\n<b>Окно подписки (/start):</b> Flowly → TGrass → PiarFlow → MGRAM + твои каналы" + \
         f"\n📌 Твои каналы в окне подписки: {own_state}" + \
-        "\n<b>Раздел «💎 Задание»:</b> Flyer → Flowly → Traffy → TGrass → PiarFlow → Trafsly → свои задания" + \
+        "\n<b>Раздел «💎 Задание»:</b> Flyer → Flowly → Traffy → TGrass → PiarFlow → Trafsly → MGRAM → свои задания" + \
         f"\n🛰 Flyer: {'подключён ✅' if FLYER_KEY else 'не подключён (нет FLYER_KEY)'}" + \
         f"\n📡 Flowly: {'✅' if FLOWLY_KEY else '—'} · Traffy: {'✅' if TRAFFY_KEY else '—'}" + \
         f"\n🌿 TGrass: {'✅' if TGRASS_KEY else '—'} · PiarFlow: {'✅' if PIARFLOW_KEY else '—'} · Trafsly: {'✅' if TRAFSLY_KEY else '—'}" + \
@@ -4079,7 +4142,7 @@ async def settings_view():
             f"🔢 Спонсоров от интеграций в окне подписки: <b>{gm}</b>\n"
             f"😡 Штраф за отписку: спонсор <b>{fmt(pen)}</b> ⭐ · задание <b>{fmt(pen_task)}</b> ⭐\n"
             f"🛰 Flyer: <b>{fmt(fr)}</b> ⭐ · 🌿 TGrass: <b>{fmt(gr)}</b> ⭐\n"
-            f"📡 Flowly: <b>{fmt(xr['flowly'])}</b> ⭐ · Traffy: <b>{fmt(xr['traffy'])}</b> ⭐ · "
+            f"📡 MGRAM: <b>{fmt(xr['mgram'])}</b> ⭐ · Flowly: <b>{fmt(xr['flowly'])}</b> ⭐ · Traffy: <b>{fmt(xr['traffy'])}</b> ⭐ · "
             f"PiarFlow: <b>{fmt(xr['piarflow'])}</b> ⭐ · Trafsly: <b>{fmt(xr['trafsly'])}</b> ⭐\n\n"
             f"<i>Для отдельного человека награда, порог и число спонсоров в окне задаются в "
             f"👥 Пользователи → карточка пользователя.</i>")
@@ -4090,6 +4153,7 @@ async def settings_view():
                     [btn("🛰 Flyer", cb="a:set:flyer_reward", style="success"),
                      btn("🌿 TGrass", cb="a:set:tgrass_reward", style="success"),
                      btn("📡 Flowly", cb="a:set:flowly_reward", style="success")],
+                    [btn("📡 MGRAM", cb="a:set:mgram_reward", style="success")],
                     [btn("📡 Traffy", cb="a:set:traffy_reward", style="success"),
                      btn("📡 PiarFlow", cb="a:set:piarflow_reward", style="success"),
                      btn("📡 Trafsly", cb="a:set:trafsly_reward", style="success")],
@@ -4121,6 +4185,7 @@ async def a_set_key(c: CallbackQuery, state: FSMContext):
              "trafsly_reward": "награду за задание Trafsly (⭐)",
              "piarflow_reward": "награду за задание PiarFlow (⭐)",
              "traffy_reward": "награду за задание Traffy (⭐)",
+             "mgram_reward": "награду за задание MGRAM (⭐)",
              "gate_max": "сколько спонсоров от интеграций показывать в окне подписки (шт.)"}.get(key, key)
     await edit(c, f"Введи новое значение: <b>{label}</b>", kb([btn("✖️ Отмена", cb="a:set", style="danger")]))
     await c.answer()
@@ -4146,7 +4211,7 @@ async def a_set_value(m: Message, state: FSMContext):
 # ============================== МОИ СПОНСОРЫ (с лимитом подписок) ==============================
 # Вставить целиком ПЕРЕД заголовком «FASTAPI-ПРИЛОЖЕНИЕ». Остальной код не меняется.
 REQUIRED_COLUMNS["tasks"]["max_subs"] = "INTEGER DEFAULT 0"   # 0 = без лимита
-SCHEMA_V = "13"   # чтобы новые колонки добавились в существующую базу
+SCHEMA_V = "14"   # чтобы новые колонки добавились в существующую базу
 
 
 class SpSt(StatesGroup):
@@ -4604,7 +4669,12 @@ async def set_webhook(request: Request, key: str = ""):
         ok = await bot.set_webhook(url, secret_token=WEBHOOK_SECRET or None, allowed_updates=types)
     finally:
         await bot.session.close()
-    return {"ok": ok, "url": url, "allowed_updates": types}
+    mgram_ok = False
+    if MGRAM_KEY:
+        hook = f"https://{host}/api/hook/mgram?key={quote(WEBHOOK_SECRET)}"
+        code, data = await ext_post(f"{MGRAM_URL}/tasks/webhook", _mgram_headers(), {"url": hook})
+        mgram_ok = code == 200 and bool(data.get("ok"))
+    return {"ok": ok, "url": url, "allowed_updates": types, "mgram_webhook": mgram_ok}
 
 
 @app.get("/api/cron")
@@ -4630,7 +4700,7 @@ async def provider_hook(provider: str, request: Request, key: str = ""):
     """Вебхуки: /api/hook/flowly?key=WEBHOOK_SECRET (так же для tgrass, piarflow, trafsly и traffy)."""
     if not same(key, WEBHOOK_SECRET):
         raise HTTPException(403, "bad key")
-    if provider not in ("piarflow", "trafsly", "traffy", "flowly", "tgrass", "flyer"):
+    if provider not in ("piarflow", "trafsly", "traffy", "flowly", "tgrass", "flyer", "mgram"):
         raise HTTPException(404, "unknown provider")
     raw = await request.body()
     if provider == "flowly" and FLOWLY_WEBHOOK_SECRET:
