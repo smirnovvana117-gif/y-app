@@ -161,7 +161,7 @@ POST_PAYOUTS_TO_CHANNEL = False  # True -> после выплаты бот пи
 # Настройки по умолчанию (потом меняются в админке: ⚙️ Настройки)
 DEFAULT_SETTINGS = {
     "ref_reward": "5",        # награда за реферала
-    "ref_tasks": "2",         # сколько спонсоров с сервисов должен выполнить реферал (меньше — награды нет)
+    "ref_tasks": "3",         # столько спонсоров в окне /start = награда сразу; меньше — после 1 задания реферала
     "ref_min": "2",           # (не используется, оставлено для совместимости)
     "flyer_reward": "0.25",   # награда пользователю за одно задание от Flyer
     "flowly_reward": "0.25",  # награда за одно задание Flowly
@@ -553,6 +553,9 @@ async def init_db():
         await db.execute("UPDATE users SET gate_ok=0")
         await db.execute("DELETE FROM gate_items")
         await db.execute("INSERT OR REPLACE INTO settings(key,value) VALUES('gate_reset','1')")
+    if not await fetchone("SELECT 1 FROM settings WHERE key='ref_three'"):
+        await db.execute("INSERT OR REPLACE INTO settings(key,value) VALUES('ref_tasks','3')")
+        await db.execute("INSERT OR REPLACE INTO settings(key,value) VALUES('ref_three','1')")
     if not await fetchone("SELECT 1 FROM settings WHERE key='gate_five'"):
         await db.execute("INSERT OR REPLACE INTO settings(key,value) VALUES('gate_max','5')")
         await db.execute("INSERT OR REPLACE INTO settings(key,value) VALUES('gate_five','1')")
@@ -588,6 +591,7 @@ REQUIRED_COLUMNS = {
         "ref_penalized": "INTEGER DEFAULT 0", "fresh": "INTEGER DEFAULT 0",
         "ref_reward_custom": "REAL", "ref_paid_amount": "REAL DEFAULT 0", "gate_ok": "INTEGER DEFAULT 0",
         "gate_n": "INTEGER DEFAULT 0",
+        "young_told": "INTEGER DEFAULT 0",
         "gate_fail": "INTEGER DEFAULT 0",  # неудачные нажатия «Проверить подписку»
         # индивидуальные настройки (NULL = действует общая настройка)
         "ref_tasks_custom": "INTEGER",   # порог спонсоров для рефералов ЭТОГО пользователя
@@ -967,6 +971,17 @@ async def sponsors_done(uid: int) -> int:
     return r["c"]
 
 
+async def ref_progress(uid: int):
+    """-> (спонсоров выполнено в окне /start, заданий выполнено после него)."""
+    gate = " + ".join(f"(SELECT COUNT(*) FROM {t} WHERE user_id=? AND status='done' AND penalized=0 AND from_gate=1)"
+                      for t in ("flyer_tasks", "tgrass_tasks", "ext_tasks"))
+    tasks = " + ".join(f"(SELECT COUNT(*) FROM {t} WHERE user_id=? AND status='done' AND COALESCE(penalized,0)=0 "
+                       f"AND COALESCE(from_gate,0)=0)"
+                       for t in ("flyer_tasks", "tgrass_tasks", "ext_tasks", "user_tasks"))
+    r = await fetchone(f"SELECT {gate} AS g, {tasks} AS t", (uid,) * 7)
+    return r["g"], r["t"]
+
+
 async def try_pay_referrer(bot: Bot, uid: int, exhausted: bool = False):
     """Платит рефереру за реферала uid ОДИН раз, когда:
     • реферал прошёл окно подписки целиком (gate_ok=1, включая твои каналы);
@@ -977,10 +992,20 @@ async def try_pay_referrer(bot: Bot, uid: int, exhausted: bool = False):
     if not u or not u["referrer_id"] or u["ref_paid"] or u["ref_penalized"] or not u["gate_ok"]:
         return
     if await is_young(uid):
+        cur = await db.execute("UPDATE users SET young_told=1 WHERE id=? AND COALESCE(young_told,0)=0", (uid,))
+        if cur.rowcount:
+            try:
+                await bot.send_message(
+                    u["referrer_id"],
+                    f"{WARN_E} Пользователь {uref(u)} подписался, но его аккаунту меньше 2 лет — "
+                    f"награды за него нет.")
+            except Exception:
+                pass
         return
     referrer = await get_user(u["referrer_id"])
     need = await ref_tasks_for(referrer)
-    if need > 0 and await sponsors_done(uid) < need:
+    gate_done, tasks_done = await ref_progress(uid)
+    if need > 0 and gate_done < need and tasks_done < 1:
         return
     rr = await ref_reward_for(referrer)
     cur = await db.execute("UPDATE users SET ref_paid=1, ref_paid_amount=? WHERE id=? AND ref_paid=0", (rr, uid))
@@ -2167,6 +2192,7 @@ async def gate_show(bot: Bot, tgu, chat_id: int) -> bool:
         await db.commit()
     if not items:
         await run("UPDATE users SET gate_ok=1 WHERE id=?", (tgu.id,))
+        await try_pay_referrer(bot, tgu.id)
         return False
     await bot.send_message(chat_id, GATE_TEXT, reply_markup=gate_kb(items))
     return True
@@ -2328,15 +2354,7 @@ async def cmd_start(m: Message, command: CommandObject, state: FSMContext):
         if r and r["id"] != u["id"]:
             await run("UPDATE users SET referrer_id=?, fresh=0 WHERE id=?", (r["id"], u["id"]))
             u, is_new = await get_user(u["id"]), True
-    if is_new and u["referrer_id"] and await is_young(u["id"]):
-        try:
-            await m.bot.send_message(
-                u["referrer_id"],
-                f"{WARN_E} Пользователь {uref(u)} пришёл по твоей ссылке, но его аккаунту меньше 2 лет — "
-                f"награда за него не начисляется.")
-        except Exception:
-            pass
-    elif is_new and u["referrer_id"]:
+    if is_new and u["referrer_id"]:
         rr = fmt(await ref_reward_for(await get_user(u["referrer_id"])))
         try:
             await m.bot.send_message(
@@ -2398,7 +2416,7 @@ async def cmd_reset(m: Message, state: FSMContext):
     uid = u["id"]
     # gate_n (выбор числа спонсоров) и индивидуальные настройки при сбросе НЕ трогаем
     await db.execute("UPDATE users SET balance=0, earned=0, withdrawn=0, referrer_id=NULL, ref_paid=0, "
-                     "ref_penalized=0, ref_paid_amount=0, gate_ok=0, fresh=1 WHERE id=?", (uid,))
+                     "ref_penalized=0, ref_paid_amount=0, gate_ok=0, young_told=0, fresh=1 WHERE id=?", (uid,))
     for table in ("user_tasks", "flyer_tasks", "tgrass_tasks", "ext_tasks", "promo_uses", "gate_items"):
         await db.execute(f"DELETE FROM {table} WHERE user_id=?", (uid,))
     await db.commit()
@@ -4186,7 +4204,7 @@ async def settings_view():
     xr = {k: await get_setting(f"{k}_reward") for k in EXT_NAMES}
     text = (f"⚙️ <b>Настройки (общие, для всех)</b>\n\n"
             f"💰 Награда за реферала: <b>{fmt(rr)}</b> ⭐\n"
-            f"🎯 Порог спонсоров для награды: <b>{rt}</b> (меньше — награды нет)\n"
+            f"🎯 Порог спонсоров для награды: <b>{rt}</b> (меньше — нужно 1 задание реферала)\n"
             f"🔢 Спонсоров от интеграций в окне подписки: <b>{gm}</b>\n"
             f"😡 Штраф за отписку: спонсор <b>{fmt(pen)}</b> ⭐ · задание <b>{fmt(pen_task)}</b> ⭐\n"
             f"🛰 Flyer: <b>{fmt(fr)}</b> ⭐ · 🌿 TGrass: <b>{fmt(gr)}</b> ⭐\n"
@@ -4261,7 +4279,7 @@ async def a_set_value(m: Message, state: FSMContext):
 # ============================== МОИ СПОНСОРЫ (с лимитом подписок) ==============================
 # Вставить целиком ПЕРЕД заголовком «FASTAPI-ПРИЛОЖЕНИЕ». Остальной код не меняется.
 REQUIRED_COLUMNS["tasks"]["max_subs"] = "INTEGER DEFAULT 0"   # 0 = без лимита
-SCHEMA_V = "16"   # чтобы новые колонки добавились в существующую базу
+SCHEMA_V = "17"   # чтобы новые колонки добавились в существующую базу
 
 
 class SpSt(StatesGroup):
