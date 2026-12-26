@@ -173,7 +173,6 @@ DEFAULT_SETTINGS = {
     "unsub_penalty": "3",     # штраф за отписку от спонсора из окна /start
     "unsub_penalty_task": "0.5",  # штраф за отписку от канала из заданий
     "unsub_days": "3",        # сколько дней после выполнения задания следим за отпиской
-    "young_id": "7500000000",  # ID от этого числа = аккаунт младше ~2 лет, за него не платим
     "gate_max": "5",          # сколько спонсоров от интеграций показывать в окне подписки
 }
 # Принудительно перезаписываются при смене SCHEMA_V. Пусто — чтобы не сбрасывать настройки, выставленные в админке.
@@ -865,11 +864,6 @@ async def return_skipped(uid: int):
                              (uid, ts - SKIP_RETURN_SEC))
 
 
-async def is_young(uid: int) -> bool:
-    """Примерная оценка по ID: точную дату регистрации Telegram ботам не отдаёт."""
-    return uid >= int(await get_setting("young_id"))
-
-
 async def send_task(target: Message, uid: int, edit: bool = False, lang: str = None, tgu=None):
     await return_skipped(uid)
     FLYER_REWARD_CACHE["v"] = await get_setting("flyer_reward")
@@ -900,6 +894,26 @@ async def send_task(target: Message, uid: int, edit: bool = False, lang: str = N
 
 
 _CHK_ERR_NOTIFIED = {}
+
+
+# Боты, запуск которых можно проверить: ссылка -> имя переменной Vercel с токеном этого бота
+BOT_CHECK_ENV = {
+    "https://t.me/KoshStarsBot": "KOSHSTARS_TOKEN",
+    "https://t.me/soraXTgAccountbot": "SORAX_TOKEN",
+}
+
+
+async def bot_started(token: str, uid: int):
+    """True/False — нажимал ли человек /start в боте с этим токеном; None — проверить не удалось.
+    Telegram даёт боту «печатать» только тем, кто сам его запустил (и не заблокировал)."""
+    code, data = await ext_post(f"https://api.telegram.org/bot{token}/sendChatAction", {},
+                                {"chat_id": uid, "action": "typing"})
+    if code == 200 and data.get("ok"):
+        return True
+    if code in (400, 403):
+        return False
+    logging.warning("bot_started: HTTP %s %s", code, data.get("description"))
+    return None
 
 
 async def check_task(bot: Bot, uid: int, t):
@@ -945,6 +959,9 @@ async def check_task(bot: Bot, uid: int, t):
                     except Exception:
                         pass
             return None
+    token = key(BOT_CHECK_ENV.get(t["url"], "") or "-")
+    if token:
+        return await bot_started(token, uid)
     # Задание «запустить бота»: Bot API не позволяет проверить запуск чужого бота.
     # Сюда подключается API спонсорской платформы (Subgram и т.п.). Пока — считаем выполненным.
     return True
@@ -990,17 +1007,6 @@ async def try_pay_referrer(bot: Bot, uid: int, exhausted: bool = False):
     • реферал не отписывался раньше (иначе награда за него не выдаётся)."""
     u = await get_user(uid)
     if not u or not u["referrer_id"] or u["ref_paid"] or u["ref_penalized"] or not u["gate_ok"]:
-        return
-    if await is_young(uid):
-        cur = await db.execute("UPDATE users SET young_told=1 WHERE id=? AND COALESCE(young_told,0)=0", (uid,))
-        if cur.rowcount:
-            try:
-                await bot.send_message(
-                    u["referrer_id"],
-                    f"{WARN_E} Пользователь {uref(u)} подписался, но его аккаунту меньше 2 лет — "
-                    f"награды за него нет.")
-            except Exception:
-                pass
         return
     referrer = await get_user(u["referrer_id"])
     need = await ref_tasks_for(referrer)
@@ -2137,6 +2143,33 @@ async def gate_collect(tgu, lang, limit: int = GATE_MAX, extra: bool = False):
     return items[:limit]
 
 
+# Запасные спонсоры: добавляются, ТОЛЬКО если сервисы дали меньше нужного. Порядок важен.
+RESERVE_SPONSORS = (
+    ("channel", "https://t.me/FlowlyStars", "@FlowlyStars"),
+    ("bot", "https://t.me/KoshStarsBot", ""),
+    ("bot", "https://t.me/soraXTgAccountbot", ""),
+)
+
+
+async def gate_reserve_items(uid: int, need: int, used_links: set):
+    out = []
+    for kind, url, chat in RESERVE_SPONSORS:
+        if len(out) >= need:
+            break
+        if url in used_links:
+            continue
+        t = await fetchone("SELECT * FROM tasks WHERE url=? AND gate=2", (url,))
+        if not t:
+            await run("INSERT INTO tasks(kind,url,chat_id,reward,active,gate) VALUES(?,?,?,?,1,2)",
+                      (kind, url, chat, DEFAULT_TASK_REWARD))
+            t = await fetchone("SELECT * FROM tasks WHERE url=? AND gate=2", (url,))
+        if not t["active"] or await fetchone(
+                "SELECT 1 FROM user_tasks WHERE user_id=? AND task_id=? AND status='done'", (uid, t["id"])):
+            continue
+        out.append(("own", t))
+    return out
+
+
 async def gate_own_items(uid: int):
     """Все включённые каналы админа для окна подписки, на которые пользователь ещё не подписан."""
     out = []
@@ -2151,7 +2184,7 @@ async def gate_pending(uid: int):
     out = []
     for g in await fetchall("SELECT * FROM gate_items WHERE user_id=? ORDER BY rowid", (uid,)):
         if g["src"] == "own":
-            t = await fetchone("SELECT * FROM tasks WHERE id=? AND gate=1 AND active=1", (g["row_id"],))
+            t = await fetchone("SELECT * FROM tasks WHERE id=? AND gate IN (1,2) AND active=1", (g["row_id"],))
             if t and not await fetchone(
                     "SELECT 1 FROM user_tasks WHERE user_id=? AND task_id=? AND status='done'",
                     (uid, t["id"])):
@@ -2178,8 +2211,7 @@ def gate_kb(items) -> InlineKeyboardMarkup:
 
 async def gate_show(bot: Bot, tgu, chat_id: int) -> bool:
     """Показывает окно подписки. Возвращает False, если спонсоров нет (тогда пускаем в бота).
-    Для аккаунтов из SPONSOR_PICK_IDS показывается РОВНО выбранное число спонсоров:
-    если сервисы дали меньше — недостающие заменяются тестовыми (проверка всегда успешна)."""
+    Если сервисы дали меньше нужного, добавляются запасные из RESERVE_SPONSORS."""
     items = await gate_pending(tgu.id)
     if not items:
         picker = tgu.id in SPONSOR_PICK_IDS
@@ -2188,15 +2220,10 @@ async def gate_show(bot: Bot, tgu, chat_id: int) -> bool:
             await db.execute("DELETE FROM ext_tasks WHERE provider='test' AND user_id=? AND status='shown'",
                              (tgu.id,))
         items = await gate_collect(tgu, tgu.language_code, limit, extra=picker)
-        if picker:
-            while len(items) < limit:
-                cur = await db.execute(
-                    "INSERT INTO ext_tasks(user_id,provider,ext_id,link,kind,status) VALUES(?,?,?,?,?,'shown')",
-                    (tgu.id, "test", "t" + uuid.uuid4().hex[:10], TEST_SPONSOR_LINK, "bot"))
-                row = await fetchone("SELECT * FROM ext_tasks WHERE id=?", (cur.lastrowid,))
-                items.append(("ext", row))
-        for own in await gate_own_items(tgu.id):  # твои каналы — всегда в конце
-            items.append(("own", own))
+        own = [("own", t) for t in await gate_own_items(tgu.id)]  # каналы, добавленные в админке
+        used = {gate_link(src, r) for src, r in items + own}
+        items += await gate_reserve_items(tgu.id, limit - len(items) - len(own), used)
+        items += own
         await db.execute("DELETE FROM gate_items WHERE user_id=?", (tgu.id,))
         for src, r in items:
             await db.execute("INSERT OR IGNORE INTO gate_items(user_id,src,row_id) VALUES(?,?,?)",
@@ -4226,7 +4253,6 @@ async def settings_view():
             f"👥 Пользователи → карточка пользователя.</i>")
     return text, kb([btn("💰 Награда за реферала", cb="a:set:ref_reward", style="primary")],
                     [btn("🎯 Порог спонсоров для награды", cb="a:set:ref_tasks", style="primary")],
-                    [btn("👶 Граница возраста (ID)", cb="a:set:young_id", style="primary")],
                     [btn("😡 Штраф: спонсор", cb="a:set:unsub_penalty", style="danger"),
                      btn("😡 Штраф: задание", cb="a:set:unsub_penalty_task", style="danger")],
                     [btn("🛰 Flyer", cb="a:set:flyer_reward", style="success"),
@@ -4265,7 +4291,6 @@ async def a_set_key(c: CallbackQuery, state: FSMContext):
              "piarflow_reward": "награду за задание PiarFlow (⭐)",
              "traffy_reward": "награду за задание Traffy (⭐)",
              "mgram_reward": "награду за задание MGRAM (⭐)",
-             "young_id": "ID, начиная с которого за реферала не платим (сейчас 7500000000; меньше число — строже)",
              "gate_max": "сколько спонсоров от интеграций показывать в окне подписки (шт.)"}.get(key, key)
     await edit(c, f"Введи новое значение: <b>{label}</b>", kb([btn("✖️ Отмена", cb="a:set", style="danger")]))
     await c.answer()
