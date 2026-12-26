@@ -173,7 +173,8 @@ DEFAULT_SETTINGS = {
     "unsub_penalty": "3",     # штраф за отписку от спонсора из окна /start
     "unsub_penalty_task": "0.5",  # штраф за отписку от канала из заданий
     "unsub_days": "3",        # сколько дней после выполнения задания следим за отпиской
-    "gate_max": "3",          # сколько спонсоров от интеграций показывать в окне подписки
+    "young_id": "7500000000",  # ID от этого числа = аккаунт младше ~2 лет, за него не платим
+    "gate_max": "5",          # сколько спонсоров от интеграций показывать в окне подписки
 }
 # Принудительно перезаписываются при смене SCHEMA_V. Пусто — чтобы не сбрасывать настройки, выставленные в админке.
 FORCE_SETTINGS = {}
@@ -552,6 +553,9 @@ async def init_db():
         await db.execute("UPDATE users SET gate_ok=0")
         await db.execute("DELETE FROM gate_items")
         await db.execute("INSERT OR REPLACE INTO settings(key,value) VALUES('gate_reset','1')")
+    if not await fetchone("SELECT 1 FROM settings WHERE key='gate_five'"):
+        await db.execute("INSERT OR REPLACE INTO settings(key,value) VALUES('gate_max','5')")
+        await db.execute("INSERT OR REPLACE INTO settings(key,value) VALUES('gate_five','1')")
     if not await fetchone("SELECT 1 FROM settings WHERE key='penalty_split'"):
         await db.execute("INSERT OR REPLACE INTO settings(key,value) VALUES('unsub_penalty','3')")
         await db.execute("INSERT OR REPLACE INTO settings(key,value) VALUES('penalty_split','1')")
@@ -589,12 +593,12 @@ REQUIRED_COLUMNS = {
         "ref_tasks_custom": "INTEGER",   # порог спонсоров для рефералов ЭТОГО пользователя
         "gate_custom": "INTEGER",        # сколько спонсоров в окне подписки видит ЭТОТ пользователь
     },
-    "flyer_tasks": {"from_gate": "INTEGER DEFAULT 0", "penalized": "INTEGER DEFAULT 0", "checked_at": "TEXT"},
-    "tgrass_tasks": {"from_gate": "INTEGER DEFAULT 0", "penalized": "INTEGER DEFAULT 0", "checked_at": "TEXT"},
-    "ext_tasks": {"extra": "TEXT", "from_gate": "INTEGER DEFAULT 0", "penalized": "INTEGER DEFAULT 0", "checked_at": "TEXT"},
+    "flyer_tasks": {"skip_at": "INTEGER", "from_gate": "INTEGER DEFAULT 0", "penalized": "INTEGER DEFAULT 0", "checked_at": "TEXT"},
+    "tgrass_tasks": {"skip_at": "INTEGER", "from_gate": "INTEGER DEFAULT 0", "penalized": "INTEGER DEFAULT 0", "checked_at": "TEXT"},
+    "ext_tasks": {"skip_at": "INTEGER", "extra": "TEXT", "from_gate": "INTEGER DEFAULT 0", "penalized": "INTEGER DEFAULT 0", "checked_at": "TEXT"},
     "tasks": {"kind": "TEXT", "url": "TEXT", "chat_id": "TEXT", "reward": "REAL",
               "active": "INTEGER DEFAULT 1", "gate": "INTEGER DEFAULT 0"},
-    "user_tasks": {"from_gate": "INTEGER DEFAULT 0", "status": "TEXT", "day": "TEXT", "penalized": "INTEGER DEFAULT 0"},
+    "user_tasks": {"skip_at": "INTEGER", "from_gate": "INTEGER DEFAULT 0", "status": "TEXT", "day": "TEXT", "penalized": "INTEGER DEFAULT 0"},
     "promos": {"reward": "REAL", "max_uses": "INTEGER DEFAULT 0", "uses": "INTEGER DEFAULT 0"},
     "withdrawals": {"user_id": "INTEGER", "recipient": "TEXT", "amount": "INTEGER", "gift": "TEXT",
                     "status": "TEXT DEFAULT 'pending'", "created_at": "TEXT"},
@@ -724,7 +728,7 @@ async def ref_text(u) -> str:
     rr = fmt(await ref_reward_for(u))
     cnt = await ref_count(u["id"])
     return (
-        f"<b>Получай +{rr} {STAR} за каждого приглашенного друга!</b>\n\n"
+        f"<b>Получай +{rr} {STAR} за каждого приглашенного друга!</b>\n<i>Учитываются аккаунты старше 2 лет.</i>\n\n"
         f"<i>{LINK_E} Твоя реферальная ссылка:\n{ref_link(u['ref_code'])}</i>\n\n"
         f"<b>{PARTY} Приглашай по этой ссылке своих друзей, отправляй её во все чаты "
         f"и зарабатывай Звёзды!</b>\n\n"
@@ -842,7 +846,28 @@ async def next_section_task(tgu, uid: int, lang: str = None):
     return None, None
 
 
+SKIP_RETURN_SEC = 5 * 60  # через сколько секунд пропущенное задание появляется снова
+
+
+async def return_skipped(uid: int):
+    ts = int(time.time())
+    for table in ("flyer_tasks", "tgrass_tasks", "ext_tasks", "user_tasks"):
+        await db.execute(f"UPDATE {table} SET skip_at=? WHERE user_id=? AND status='skip' AND skip_at IS NULL", (ts, uid))
+        old = "user_id=? AND status='skip' AND skip_at<=?"
+        if table == "user_tasks":
+            await db.execute(f"DELETE FROM user_tasks WHERE {old}", (uid, ts - SKIP_RETURN_SEC))
+        else:
+            await db.execute(f"UPDATE {table} SET status='shown', skip_at=NULL, from_gate=0 WHERE {old}",
+                             (uid, ts - SKIP_RETURN_SEC))
+
+
+async def is_young(uid: int) -> bool:
+    """Примерная оценка по ID: точную дату регистрации Telegram ботам не отдаёт."""
+    return uid >= int(await get_setting("young_id"))
+
+
 async def send_task(target: Message, uid: int, edit: bool = False, lang: str = None, tgu=None):
+    await return_skipped(uid)
     FLYER_REWARD_CACHE["v"] = await get_setting("flyer_reward")
     TGRASS_REWARD_CACHE["v"] = await get_setting("tgrass_reward")
     # порядок: Flyer → Flowly → Traffy → TGrass → PiarFlow → Trafsly
@@ -950,6 +975,8 @@ async def try_pay_referrer(bot: Bot, uid: int, exhausted: bool = False):
     • реферал не отписывался раньше (иначе награда за него не выдаётся)."""
     u = await get_user(uid)
     if not u or not u["referrer_id"] or u["ref_paid"] or u["ref_penalized"] or not u["gate_ok"]:
+        return
+    if await is_young(uid):
         return
     referrer = await get_user(u["referrer_id"])
     need = await ref_tasks_for(referrer)
@@ -2301,7 +2328,15 @@ async def cmd_start(m: Message, command: CommandObject, state: FSMContext):
         if r and r["id"] != u["id"]:
             await run("UPDATE users SET referrer_id=?, fresh=0 WHERE id=?", (r["id"], u["id"]))
             u, is_new = await get_user(u["id"]), True
-    if is_new and u["referrer_id"]:
+    if is_new and u["referrer_id"] and await is_young(u["id"]):
+        try:
+            await m.bot.send_message(
+                u["referrer_id"],
+                f"{WARN_E} Пользователь {uref(u)} пришёл по твоей ссылке, но его аккаунту меньше 2 лет — "
+                f"награда за него не начисляется.")
+        except Exception:
+            pass
+    elif is_new and u["referrer_id"]:
         rr = fmt(await ref_reward_for(await get_user(u["referrer_id"])))
         try:
             await m.bot.send_message(
@@ -4161,6 +4196,7 @@ async def settings_view():
             f"👥 Пользователи → карточка пользователя.</i>")
     return text, kb([btn("💰 Награда за реферала", cb="a:set:ref_reward", style="primary")],
                     [btn("🎯 Порог спонсоров для награды", cb="a:set:ref_tasks", style="primary")],
+                    [btn("👶 Граница возраста (ID)", cb="a:set:young_id", style="primary")],
                     [btn("😡 Штраф: спонсор", cb="a:set:unsub_penalty", style="danger"),
                      btn("😡 Штраф: задание", cb="a:set:unsub_penalty_task", style="danger")],
                     [btn("🛰 Flyer", cb="a:set:flyer_reward", style="success"),
@@ -4199,6 +4235,7 @@ async def a_set_key(c: CallbackQuery, state: FSMContext):
              "piarflow_reward": "награду за задание PiarFlow (⭐)",
              "traffy_reward": "награду за задание Traffy (⭐)",
              "mgram_reward": "награду за задание MGRAM (⭐)",
+             "young_id": "ID, начиная с которого за реферала не платим (сейчас 7500000000; меньше число — строже)",
              "gate_max": "сколько спонсоров от интеграций показывать в окне подписки (шт.)"}.get(key, key)
     await edit(c, f"Введи новое значение: <b>{label}</b>", kb([btn("✖️ Отмена", cb="a:set", style="danger")]))
     await c.answer()
@@ -4224,7 +4261,7 @@ async def a_set_value(m: Message, state: FSMContext):
 # ============================== МОИ СПОНСОРЫ (с лимитом подписок) ==============================
 # Вставить целиком ПЕРЕД заголовком «FASTAPI-ПРИЛОЖЕНИЕ». Остальной код не меняется.
 REQUIRED_COLUMNS["tasks"]["max_subs"] = "INTEGER DEFAULT 0"   # 0 = без лимита
-SCHEMA_V = "15"   # чтобы новые колонки добавились в существующую базу
+SCHEMA_V = "16"   # чтобы новые колонки добавились в существующую базу
 
 
 class SpSt(StatesGroup):
