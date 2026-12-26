@@ -1093,6 +1093,18 @@ async def apply_unsub_penalty(bot: Bot, uid: int, link: str, table: str, where: 
 UNSUB_STATS = {"penalized": 0}
 
 
+async def check_unsubs_if_due(bot: Bot):
+    """Запускает проверку отписок не чаще раза в UNSUB_CHECK_INTERVAL (без внешнего расписания)."""
+    row = await fetchone("SELECT value FROM settings WHERE key='unsub_last'")
+    if row and time.time() - float(row["value"]) < UNSUB_CHECK_INTERVAL:
+        return
+    await run("INSERT OR REPLACE INTO settings(key,value) VALUES('unsub_last',?)", (str(time.time()),))
+    try:
+        await check_unsubs(bot, budget=2)
+    except Exception:
+        logging.exception("auto unsub check")
+
+
 async def check_unsubs(bot: Bot, budget: float = None) -> list:
     """Проверяет отписки. Возвращает строки отчёта (для /unsub и логов)."""
     days = int(await get_setting("unsub_days"))
@@ -1188,7 +1200,7 @@ async def check_unsubs(bot: Bot, budget: float = None) -> list:
     async def tgrass():
         rows = await fetchall(
             "SELECT g.* FROM tgrass_tasks g JOIN users u ON u.id=g.user_id "
-            "WHERE g.status='done' AND g.penalized=0 AND g.kind='channel' "
+            "WHERE g.status='done' AND g.penalized=0 AND COALESCE(g.kind,'') NOT IN ('bot','resource','miniapp') "
             f"{REFC} AND g.day>=? "
             "ORDER BY COALESCE(g.checked_at,'') ASC, g.id ASC LIMIT 200", (cutoff,))
         pairs = await probe(rows, lambda r: tgrass_call("check", {"tg_user_id": r["user_id"], "offer_id": r["offer_id"]}))
@@ -1199,7 +1211,7 @@ async def check_unsubs(bot: Bot, budget: float = None) -> list:
     async def ext():
         rows = await fetchall(
             "SELECT e.* FROM ext_tasks e JOIN users u ON u.id=e.user_id "
-            "WHERE e.status='done' AND e.penalized=0 AND e.kind='channel' AND e.provider!='test' "
+            "WHERE e.status='done' AND e.penalized=0 AND COALESCE(e.kind,'') NOT IN ('bot','resource','miniapp') AND e.provider!='test' "
             f"{REFC} AND e.day>=? "
             "ORDER BY COALESCE(e.checked_at,'') ASC, e.id ASC LIMIT 200", (cutoff,))
         pairs = await probe(rows, lambda r: EXT_CHECK[r["provider"]](r["user_id"], r))
@@ -4715,6 +4727,7 @@ async def webhook(request: Request):
         async with db.session():
             await ensure_ready(bot)
             await dp.feed_update(bot, update)
+            await check_unsubs_if_due(bot)
     except DBBusy:
         raise HTTPException(503, "db busy")  # Telegram повторит этот апдейт позже
     except Exception:
