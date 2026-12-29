@@ -5129,4 +5129,43 @@ _old_check_unsubs_if_due = check_unsubs_if_due
 async def check_unsubs_if_due(bot):
     await pay_pending_refs(bot)
     await _old_check_unsubs_if_due(bot)
+ # ============================== СПОНСОРЫ: ПОРЯДОК И ШТРАФ ЗА НЕХВАТКУ ==============================
+# Вставить в самый конец кода, ПОСЛЕ блока «ИСПРАВЛЕНИЕ НАГРАДЫ ЗА РЕФЕРАЛА».
+SCHEMA_V = "20"
+REQUIRED_COLUMNS["users"]["gate_short"] = "INTEGER DEFAULT 0"
+
+# В окне подписки только эти три. В разделе «Задание» остаются все интеграции.
+GATE_PROVIDERS = (g_mgram, g_tgrass, g_piarflow)
+
+
+async def g_traffy(tgu, lang, n):   # Traffy больше не попадает в окно подписки
+    return []
+
+
+_NEED_OWN = {}   # сколько спонсоров не хватило от интеграций
+_old_gate_collect = gate_collect
+_old_gate_own_items = gate_own_items
+_old_score_user = score_user
+
+
+async def gate_collect(tgu, lang, limit: int = GATE_MAX, extra: bool = False):
+    items = await _old_gate_collect(tgu, lang, limit, extra)
+    need = max(0, limit - len(items))
+    _NEED_OWN[tgu.id] = need
+    await run("UPDATE users SET gate_short=? WHERE id=?", (int(need > 0), tgu.id))
+    return items
+
+
+async def gate_own_items(uid: int):
+    """Свои спонсоры показываются только вместо недостающих."""
+    need = _NEED_OWN.pop(uid, 0)
+    return (await _old_gate_own_items(uid))[:need]
+
+
+async def score_user(bot, u):
+    score, details = await _old_score_user(bot, u)
+    if u["gate_short"]:
+        score -= 2
+        details += ", не набралось спонсоров -2"
+    return score, details
  
