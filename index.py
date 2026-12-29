@@ -5060,4 +5060,73 @@ async def fallback(request: Request, full_path: str):
             return await set_webhook(request, key=qkey)  # установка вебхука
     return {"error": "no route", "seen_path": request.scope["path"],
             "query_keys": list(request.query_params.keys())}
+ # ============================== ИСПРАВЛЕНИЕ НАГРАДЫ ЗА РЕФЕРАЛА ==============================
+# Вставить целиком ПЕРЕД заголовком «FASTAPI-ПРИЛОЖЕНИЕ» (после блока «АНТИСПАМ»).
+SCHEMA_V = "19"       # заново проверит, что колонки для баллов есть в базе
+PENDING_BATCH = 3     # сколько «зависших» наград выдавать за один апдейт
+
+
+async def notify_referrer(bot, chat_id: int, text: str):
+    """Отправляет уведомление; если Telegram не принял премиум-эмодзи, шлёт с обычными."""
+    try:
+        try:
+            await bot.send_message(chat_id, text)
+        except TelegramBadRequest:
+            await bot.send_message(chat_id, re.sub(r"</?tg-emoji[^>]*>", "", text))
+    except Exception:
+        logging.exception("не удалось уведомить пригласившего %s", chat_id)
+
+
+async def try_pay_referrer(bot, uid: int, exhausted: bool = False):
+    """Награда выдаётся ОДИН раз за каждого реферала, сразу после окна подписки.
+    Порога по количеству спонсоров больше нет. Сумма зависит от баллов проверки."""
+    u = await get_user(uid)
+    if not u or not u["referrer_id"] or u["ref_paid"] or not u["gate_ok"]:
+        return
+    referrer = await get_user(u["referrer_id"])
+    if not referrer:
+        return
+    full = await ref_reward_for(referrer)
+    try:
+        score, details = await score_user(bot, u)
+    except Exception:
+        logging.exception("проверка на бота не удалась, user=%s", uid)
+        score, details = 0, "проверка не удалась"
+    amount = score_reward(score, full)
+    cur = await db.execute(
+        "UPDATE users SET ref_paid=1, ref_paid_amount=?, ref_penalized=0, score=?, score_info=? "
+        "WHERE id=? AND ref_paid=0", (amount, score, details, uid))
+    if cur.rowcount == 0:
+        return
+    await credit(referrer["id"], amount)
+
+    if score <= SCORE_BOT:
+        text = (f"{WARN_E} <b>Реферал попал под подозрение</b>\n\n"
+                f"Аккаунт {uref(u)} похож на бота, поэтому награда за него снижена.\n\n"
+                f"Начислено: <b>{fmt(amount)}</b> {STAR}\n\n"
+                f'Не согласны? <a href="{SUPPORT_URL}">Напишите в поддержку</a>.')
+    else:
+        text = (f"{CHECK_E} Пользователь {uref(u)} подписался на спонсоров!\n\n"
+                f"Ты получаешь {fmt(amount)} {STAR}")
+    await notify_referrer(bot, referrer["id"], text)
+
+
+async def pay_pending_refs(bot):
+    """Довыдаёт награды тем, кто уже прошёл окно подписки, но застрял на старом пороге."""
+    rows = await fetchall(
+        "SELECT u.id FROM users u JOIN users r ON r.id=u.referrer_id "
+        "WHERE u.gate_ok=1 AND COALESCE(u.ref_paid,0)=0 LIMIT ?", (PENDING_BATCH,))
+    for row in rows:
+        try:
+            await try_pay_referrer(bot, row["id"])
+        except Exception:
+            logging.exception("довыдача награды, user=%s", row["id"])
+
+
+_old_check_unsubs_if_due = check_unsubs_if_due
+
+
+async def check_unsubs_if_due(bot):
+    await pay_pending_refs(bot)
+    await _old_check_unsubs_if_due(bot)
  
