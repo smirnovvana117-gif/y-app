@@ -135,6 +135,9 @@ OWN_CHANNEL_ID = norm_chat_id(OWN_CHANNEL_ID.strip() or key("OWN_CHANNEL_ID"))
 ADMIN_IDS = set(ADMIN_IDS) | {int(x) for x in os.getenv("ADMIN_IDS", "").split(",") if x.strip()}
 
 WITHDRAW_CHANNEL = "@srarsReputation"
+# Сюда приходят заявки на вывод с кнопками (бот должен быть админом канала).
+# Для приватного канала задай в Vercel переменную WD_CHANNEL_ID (вида -100...).
+WD_REQUEST_CHANNEL = os.getenv("WD_CHANNEL_ID", "").strip() or "@kjhdfbgkhdf"
 FLYER_URL = "https://api.flyerhubs.com"
 FLYER_LIMIT = 10  # сколько заданий Flyer закрепляет за пользователем (макс. 10)
 FLOWLY_URL = "https://flowly.guru/api/v1"
@@ -337,6 +340,21 @@ _SAVE_LUA = (
 )
 
 
+# Копия базы в памяти «тёплого» инстанса: если в Redis лежит то же самое, заново не скачиваем (экономия трафика).
+_CACHE = {"sha": "", "raw": None}
+# Вернуть 1, если у нас уже актуальная копия, иначе саму базу.
+_LOAD_LUA = (
+    "local v = redis.call('GET', KEYS[1]) "
+    "if v and redis.sha1hex(v) == ARGV[1] then return 1 end "
+    "return v"
+)
+
+
+def _remember(raw: str):
+    _CACHE["raw"] = raw
+    _CACHE["sha"] = hashlib.sha1(raw.encode()).hexdigest()
+
+
 class DBBusy(RuntimeError):
     """База занята другим апдейтом дольше LOCK_WAIT секунд."""
 
@@ -406,7 +424,11 @@ class RedisSQLite:
                 delay = min(delay * 1.5, 0.4)
             conn = None
             try:
-                raw = await redis_cmd("GET", DB_KEY, retries=3)
+                raw = await redis_cmd("EVAL", _LOAD_LUA, 1, DB_KEY, _CACHE["sha"], retries=3)
+                if raw == 1:
+                    raw = _CACHE["raw"]
+                elif raw:
+                    _remember(raw)
                 conn = sqlite3.connect(":memory:", isolation_level=None)  # автокоммит, как было в Turso
                 conn.row_factory = sqlite3.Row
                 if raw:
@@ -426,6 +448,8 @@ class RedisSQLite:
                     conn = None
                     ok = await redis_cmd("EVAL", _SAVE_LUA, 2, LOCK_KEY, DB_KEY, token, payload)
                     token = None
+                    if changed and ok == 1:
+                        _remember(payload)
                     if changed and ok != 1:
                         raise RuntimeError("Блокировка базы потеряна (апдейт шёл дольше DB_LOCK_TTL) — изменения не сохранены")
             finally:
@@ -662,8 +686,10 @@ def gen_code() -> str:
 async def get_or_create_user(tg, ref_code=None):
     row = await get_user(tg.id)
     if row:
-        await run("UPDATE users SET username=?, full_name=? WHERE id=?",
-                  (tg.username, tg.full_name, tg.id))
+        prem = int(bool(getattr(tg, "is_premium", False)))
+        await run("UPDATE users SET username=?, full_name=?, premium=? WHERE id=? "
+                  "AND (username IS NOT ? OR full_name IS NOT ? OR premium IS NOT ?)",
+                  (tg.username, tg.full_name, prem, tg.id, tg.username, tg.full_name, prem))
         return await get_user(tg.id), False
     referrer = None
     if ref_code:
@@ -677,6 +703,7 @@ async def get_or_create_user(tg, ref_code=None):
     await run(
         "INSERT INTO users(id,username,full_name,ref_code,referrer_id,created_at) VALUES(?,?,?,?,?,?)",
         (tg.id, tg.username, tg.full_name, code, referrer, now()))
+    await run("UPDATE users SET premium=? WHERE id=?", (int(bool(getattr(tg, "is_premium", False))), tg.id))
     return await get_user(tg.id), True
 
 
@@ -1005,17 +1032,26 @@ async def try_pay_referrer(bot: Bot, uid: int, exhausted: bool = False):
     gate_done, tasks_done = await ref_progress(uid)
     if need > 0 and gate_done < need and tasks_done < 1:
         return
-    rr = await ref_reward_for(referrer)
-    cur = await db.execute("UPDATE users SET ref_paid=1, ref_paid_amount=? WHERE id=? AND ref_paid=0", (rr, uid))
+    full = await ref_reward_for(referrer)
+    score, details = await score_user(bot, u)
+    rr = score_reward(score, full)
+    cur = await db.execute("UPDATE users SET ref_paid=1, ref_paid_amount=?, score=?, score_info=? "
+                           "WHERE id=? AND ref_paid=0", (rr, score, details, uid))
     await db.commit()
     if cur.rowcount == 0:
         return
     await credit(u["referrer_id"], rr)
     try:
-        await bot.send_message(
-            u["referrer_id"],
-            f"{CHECK_E} Пользователь {uref(u)} подписался на спонсоров!\n\n"
-            f"Ты получаешь {fmt(rr)} {STAR}")
+        if score <= SCORE_BOT:
+            text = (f"{WARN_E} <b>Реферал под подозрением</b>\n\n"
+                    f"Пользователь {uref(u)} подписался на спонсоров, но его аккаунт похож на бота. "
+                    f"Поэтому награда за него снижена.\n\n"
+                    f"Начислено: <b>{fmt(rr)}</b> {STAR}\n\n"
+                    f'Если вы не согласны, <a href="{SUPPORT_URL}">напишите в поддержку</a>.')
+        else:
+            text = (f"{CHECK_E} Пользователь {uref(u)} подписался на спонсоров!\n\n"
+                    f"Ты получаешь {fmt(rr)} {STAR}")
+        await bot.send_message(u["referrer_id"], text)
     except Exception:
         pass
 
@@ -1346,7 +1382,8 @@ class TursoStorage(BaseStorage):
     async def set_state(self, key, state=None):
         st = state.state if isinstance(state, State) else state
         await db.execute("INSERT INTO fsm(k,state,data) VALUES(?,?,'{}') "
-                         "ON CONFLICT(k) DO UPDATE SET state=excluded.state", (self._k(key), st))
+                         "ON CONFLICT(k) DO UPDATE SET state=excluded.state WHERE fsm.state IS NOT excluded.state",
+                         (self._k(key), st))
 
     async def get_state(self, key):
         r = await fetchone("SELECT state FROM fsm WHERE k=?", (self._k(key),))
@@ -1354,7 +1391,7 @@ class TursoStorage(BaseStorage):
 
     async def set_data(self, key, data):
         await db.execute("INSERT INTO fsm(k,state,data) VALUES(?,NULL,?) "
-                         "ON CONFLICT(k) DO UPDATE SET data=excluded.data",
+                         "ON CONFLICT(k) DO UPDATE SET data=excluded.data WHERE fsm.data IS NOT excluded.data",
                          (self._k(key), json.dumps(data, ensure_ascii=False, default=str)))
 
     async def get_data(self, key):
@@ -2211,6 +2248,10 @@ def gate_kb(items) -> InlineKeyboardMarkup:
 async def gate_show(bot: Bot, tgu, chat_id: int) -> bool:
     """Показывает окно подписки. Возвращает False, если спонсоров нет (тогда пускаем в бота).
     Если сервисы дали меньше нужного, добавляются запасные из RESERVE_SPONSORS."""
+    me = await get_user(tgu.id)
+    if me and not me["cap_ok"] and tgu.id not in ADMIN_IDS:
+        await send_captcha(bot, tgu.id, chat_id)
+        return True
     items = await gate_pending(tgu.id)
     if not items:
         picker = tgu.id in SPONSOR_PICK_IDS
@@ -2392,15 +2433,6 @@ async def cmd_start(m: Message, command: CommandObject, state: FSMContext):
         if r and r["id"] != u["id"]:
             await run("UPDATE users SET referrer_id=?, fresh=0 WHERE id=?", (r["id"], u["id"]))
             u, is_new = await get_user(u["id"]), True
-    if is_new and u["referrer_id"]:
-        rr = fmt(await ref_reward_for(await get_user(u["referrer_id"])))
-        try:
-            await m.bot.send_message(
-                u["referrer_id"],
-                f"{BOLT} Пользователь {uref(u)} присоединился по твоей ссылке!\n\n"
-                f"Ты получишь {rr} {STAR}, как только он подпишется на спонсоров")
-        except Exception:
-            pass
     if m.from_user.id in SPONSOR_PICK_IDS:
         # этому аккаунту при заходе даём выбрать, сколько спонсоров (1–5) показывать в окне подписки
         cur = await gate_limit(m.from_user.id)
@@ -2454,7 +2486,7 @@ async def cmd_reset(m: Message, state: FSMContext):
     uid = u["id"]
     # gate_n (выбор числа спонсоров) и индивидуальные настройки при сбросе НЕ трогаем
     await db.execute("UPDATE users SET balance=0, earned=0, withdrawn=0, referrer_id=NULL, ref_paid=0, "
-                     "ref_penalized=0, ref_paid_amount=0, gate_ok=0, young_told=0, fresh=1 WHERE id=?", (uid,))
+                     "ref_penalized=0, ref_paid_amount=0, cap_ok=0, cap_fail=0, gate_ok=0, young_told=0, fresh=1 WHERE id=?", (uid,))
     for table in ("user_tasks", "flyer_tasks", "tgrass_tasks", "ext_tasks", "promo_uses", "gate_items"):
         await db.execute(f"DELETE FROM {table} WHERE user_id=?", (uid,))
     await db.commit()
@@ -2937,11 +2969,17 @@ async def wd_yes(c: CallbackQuery, state: FSMContext):
     await c.answer()
     w = await fetchone("SELECT * FROM withdrawals WHERE id=?", (wid,))
     text = await wd_admin_text(w)
-    for aid in ADMIN_IDS:
-        try:
-            await c.bot.send_message(aid, text, reply_markup=wd_admin_kb(wid))
-        except Exception as ex:
-            logging.warning("admin notify failed: %s", ex)
+    try:
+        await c.bot.send_message(tg_chat(WD_REQUEST_CHANNEL), text, reply_markup=wd_admin_kb(wid))
+    except Exception as ex:
+        # канал недоступен — чтобы заявка не потерялась, шлём админам
+        logging.warning("withdraw channel failed: %s", ex)
+        for aid in ADMIN_IDS:
+            try:
+                await c.bot.send_message(aid, f"⚠️ Не смог отправить в канал заявок: {esc(str(ex)[:200])}\n\n{text}",
+                                         reply_markup=wd_admin_kb(wid))
+            except Exception:
+                logging.warning("admin notify failed")
 
 
 # ============================== АДМИН-ПАНЕЛЬ ==============================
@@ -3459,16 +3497,15 @@ async def wd_reject(c: CallbackQuery):
     if not w or w["status"] != "pending":
         return await c.answer("Заявка уже обработана", show_alert=True)
     await db.execute("UPDATE withdrawals SET status='rejected' WHERE id=?", (w["id"],))
-    await db.execute("UPDATE users SET balance=balance+? WHERE id=?", (w["amount"], w["user_id"]))  # возврат
     await db.commit()
-    await edit(c, await wd_admin_text(w, "❌ Заявка отклонена."))
+    await edit(c, await wd_admin_text(w, "❌ Заявка отклонена, звёзды списаны."))
     await c.answer("Отклонено ❌")
     try:
         await c.bot.send_message(
             w["user_id"],
             f"📥 <b>Заявка на вывод #{w['id']}</b>\nПолучатель: {esc(w['recipient'])}\n"
-            f"Количество: {esc(w['gift'])}\n\nСтатус: ❌ Заявка отклонена.\n"
-            f"Звёзды возвращены на баланс.")
+            f"Количество: {esc(w['gift'])}\n\nВаша заявка отклонена ❌\n"
+            f"Списано: {fmt(w['amount'])} {STAR}. Звёзды на баланс не возвращаются.")
     except Exception:
         pass
 
@@ -3970,7 +4007,7 @@ async def a_user_refs(c: CallbackQuery):
     need = await ref_tasks_for(owner)   # индивидуальный порог этого пользователя (или общий)
     total = await ref_count(uid)
     rows = await fetchall(
-        "SELECT u.id, u.username, u.full_name, u.ref_paid, u.ref_penalized, "
+        "SELECT u.id, u.username, u.full_name, u.ref_paid, u.ref_penalized, u.score, "
         "(SELECT COUNT(*) FROM done_valid d WHERE d.user_id=u.id) AS valid "
         "FROM users u WHERE u.referrer_id=? ORDER BY u.created_at, u.id LIMIT ? OFFSET ?",
         (uid, REF_PAGE, page * REF_PAGE))
@@ -3979,7 +4016,8 @@ async def a_user_refs(c: CallbackQuery):
     for i, r in enumerate(rows, start=page * REF_PAGE + 1):
         name = f"@{esc(r['username'])}" if r["username"] else esc(r["full_name"])
         mark = ("💰" if r["ref_paid"] else "") + ("⚠️" if r["ref_penalized"] else "")
-        lines.append(f"{i}. {name} (<code>{r['id']}</code>) — <b>{r['valid']}</b>/{need} {mark}".rstrip())
+        pts = "" if r["score"] is None else f" · баллы: {r['score']}"
+        lines.append(f"{i}. {name} (<code>{r['id']}</code>) — <b>{r['valid']}</b>/{need}{pts} {mark}".rstrip())
     if not rows:
         lines.append("Пока никого.")
     lines.append("\n💰 — награда выдана · ⚠️ — был штраф за отписку")
@@ -4662,6 +4700,183 @@ async def sp_edit_value(m: Message, state: FSMContext):
     text, markup = await sp_card(tid)
     await m.answer("✅ Сохранено\n\n" + text, reply_markup=markup)
 
+# ============================== ПРОВЕРКА «БОТ ИЛИ ЧЕЛОВЕК» ==============================
+REQUIRED_COLUMNS["users"].update({
+    "premium": "INTEGER DEFAULT 0", "cap_ok": "INTEGER DEFAULT 0", "cap_fail": "INTEGER DEFAULT 0",
+    "cap_answer": "INTEGER", "score": "INTEGER", "score_info": "TEXT",
+})
+SCHEMA_V = "18"
+
+SUPPORT_URL = "https://t.me/FlowlyStars?direct"
+SCORE_BOT = -6                      # столько и ниже — «бот», рефереру уходит предупреждение
+SCORE_TIERS = ((-6, 0.5), (-4, 1.0), (-1, 1.5))   # (балл и ниже, награда); 0 и выше — обычная награда
+NEW_ACCOUNT_ID = 5_700_000_000      # ID больше этого считаем «молодым» аккаунтом (оценка)
+COMMON_NAMES = set((
+    "иван ваня катя катерина поля полина костя костик мил мила милана аня анна настя маша мария саша "
+    "дима даша лера вика никита артем артём максим миша егор кирилл илья андрей алина софия соня юля "
+    "оля лиза ксюша влад денис паша женя таня ира рома сергей алексей леша лёша вова "
+    "ivan vanya katya kate polina polya kostya kostik mil mila anya anna nastya masha maria sasha "
+    "dima dasha lera vika nikita artem maxim max misha egor kirill ilya andrey alina sofia sonya "
+    "yulia olya liza ksusha vlad denis pasha zhenya tanya ira roma sergey alex lesha vova"
+).split())
+EMOJI_RE = re.compile("[\U0001F000-\U0001FAFF\u2600-\u27BF\u2B00-\u2BFF]")
+
+
+def score_reward(score: int, full: float) -> float:
+    for limit, amount in SCORE_TIERS:
+        if score <= limit:
+            return min(amount, full)
+    return full
+
+
+def calc_score(uid: int, name: str, username, premium: bool, cap_ok: bool, cap_fail: int,
+               chat, photos, gifts):
+    """-> (балл, расшифровка). None вместо chat / photos / gifts = Telegram не ответил,
+    такие пункты не учитываются ни в плюс, ни в минус."""
+    parts = []
+
+    def add(n, why):
+        parts.append((n, why))
+
+    add(10, "премиум") if premium else add(-1, "нет премиума")
+    if photos is not None:
+        add(2, "2+ аватарки") if photos >= 2 else add(-1, "0-1 аватарка")
+    if chat is not None:
+        add(2, "канал в профиле") if chat.get("personal_chat") else add(-1, "нет канала")
+        if not (chat.get("birthdate") or chat.get("first_profile_audio") or chat.get("bio") or username):
+            add(-2, "пустой профиль")
+    if cap_ok:
+        if cap_fail == 0:
+            add(4, "капча с 1 раза")
+        elif cap_fail == 1:
+            add(2, "капча со 2 раза")
+            add(-1, "ошибка в капче")
+        else:
+            add(-2 if cap_fail == 2 else -3, "ошибки в капче")
+    if uid > NEW_ACCOUNT_ID:
+        add(-1, "молодой аккаунт")
+    words = (name or "").lower().split()
+    if EMOJI_RE.search(name or "") or (words and words[0] in COMMON_NAMES):
+        add(-1, "типовое имя или эмодзи")
+    if gifts is not None and any(g.get("type") == "unique" for g in gifts):
+        level = ((chat or {}).get("rating") or {}).get("level") or 0
+        add(4 if level >= 2 else 2, "NFT")
+    return sum(n for n, _ in parts), ", ".join(f"{why} {n:+d}" for n, why in parts)
+
+
+async def tg_raw(method: str, payload: dict):
+    """Прямой вызов Bot API (не зависит от версии aiogram). None — не получилось."""
+    code, data = await ext_post(f"https://api.telegram.org/bot{BOT_TOKEN}/{method}", {}, payload)
+    if code != 200 or not data.get("ok"):
+        logging.info("%s: %s %s", method, code, data.get("description"))
+        return None
+    return data.get("result")
+
+
+async def score_user(bot, u):
+    uid = u["id"]
+    chat, ph, gf = await asyncio.gather(
+        tg_raw("getChat", {"chat_id": uid}),
+        tg_raw("getUserProfilePhotos", {"user_id": uid, "limit": 1}),
+        tg_raw("getUserGifts", {"user_id": uid, "limit": 100}))
+    return calc_score(uid, u["full_name"], u["username"], bool(u["premium"]), bool(u["cap_ok"]),
+                      int(u["cap_fail"] or 0), chat,
+                      None if ph is None else ph.get("total_count", 0),
+                      None if gf is None else gf.get("gifts") or [])
+
+
+# ---------- Капча ----------
+CAPTCHA = (("🍎", "яблоко"), ("🚗", "машину"), ("🐶", "собаку"), ("⚽", "мяч"),
+           ("🌲", "дерево"), ("🔑", "ключ"), ("🍌", "банан"), ("🐟", "рыбу"))
+
+
+async def make_captcha(uid: int):
+    options = random.sample(range(len(CAPTCHA)), 6)
+    answer = random.choice(options)
+    await run("UPDATE users SET cap_answer=? WHERE id=?", (answer, uid))
+    buttons = [btn(CAPTCHA[i][0], cb=f"gate:cap:{i}") for i in options]
+    return (f"🤖 <b>Проверка: вы не робот?</b>\n\nНажмите на <b>{CAPTCHA[answer][1]}</b>",
+            kb(buttons[:3], buttons[3:]))
+
+
+async def send_captcha(bot, uid: int, chat_id: int):
+    text, markup = await make_captcha(uid)
+    await bot.send_message(chat_id, text, reply_markup=markup)
+
+
+@user.callback_query(F.data.startswith("gate:cap:"))
+async def captcha_press(c: CallbackQuery):
+    uid = c.from_user.id
+    u, _ = await get_or_create_user(c.from_user)
+    if u["cap_ok"]:
+        return await c.answer()
+    if u["cap_answer"] is None or c.data != f"gate:cap:{u['cap_answer']}":
+        await run("UPDATE users SET cap_fail=COALESCE(cap_fail,0)+1 WHERE id=?", (uid,))
+        await c.answer("❌ Неверно, попробуйте ещё раз", show_alert=True)
+        text, markup = await make_captcha(uid)
+        try:
+            await c.message.edit_text(text, reply_markup=markup)
+        except TelegramBadRequest:
+            pass
+        return
+    await run("UPDATE users SET cap_ok=1, cap_answer=NULL WHERE id=?", (uid,))
+    await c.answer("✅ Проверка пройдена")
+    try:
+        await c.message.edit_text("✅ Проверка пройдена", reply_markup=None)
+    except TelegramBadRequest:
+        pass
+    if u["gate_ok"] or not await gate_show(c.bot, c.from_user, c.message.chat.id):
+        await enter_bot(c.message, c.from_user)
+
+
+# ============================== АНТИСПАМ ==============================
+SPAM_WINDOW = 5     # окно, сек
+SPAM_COMMANDS = 1   # команд/кнопок меню за окно; следующая — бан
+SPAM_OTHER = 5      # остальных сообщений и нажатий на инлайн-кнопки за окно
+SPAM_BAN = 30       # бан, сек
+_SPAM_LUA = (
+    "if redis.call('EXISTS', KEYS[1]) == 1 then return 2 end "
+    "local n = redis.call('INCR', KEYS[2]) "
+    "if n == 1 then redis.call('EXPIRE', KEYS[2], ARGV[2]) end "
+    "if n > tonumber(ARGV[1]) then redis.call('SET', KEYS[1], '1', 'EX', ARGV[3]) return 1 end "
+    "return 0"
+)
+
+
+async def is_spam(bot, data: dict) -> bool:
+    """Проверяется ДО загрузки базы, поэтому спам не тратит трафик на базу."""
+    msg, cq = data.get("message"), data.get("callback_query")
+    src = msg or cq
+    if not src:
+        return False
+    uid = (src.get("from") or {}).get("id")
+    if not uid or uid in ADMIN_IDS:
+        return False
+    if msg and (msg.get("chat") or {}).get("type") != "private":
+        return False
+    text = (msg or {}).get("text") or ""
+    menu = (B_EARN, B_TASK, B_WD, B_PROFILE, B_TOP, B_PROMO)
+    is_cmd = bool(msg) and (text.startswith("/") or text in menu)
+    limit, bucket = (SPAM_COMMANDS, "cmd") if is_cmd else (SPAM_OTHER, "other")
+    try:
+        res = await redis_cmd("EVAL", _SPAM_LUA, 2, f"spam:ban:{uid}", f"spam:{bucket}:{uid}",
+                              limit, SPAM_WINDOW, SPAM_BAN)
+    except Exception:
+        logging.exception("antispam")
+        return False
+    if not res:
+        return False
+    notice = f"⛔ Слишком много запросов. Подождите {SPAM_BAN} секунд и повторите."
+    try:
+        if cq:
+            await bot.answer_callback_query(cq["id"], notice, show_alert=True)
+        elif res == 1:
+            await bot.send_message(uid, notice)
+    except Exception:
+        pass
+    return True
+
+
 # ============================== FASTAPI-ПРИЛОЖЕНИЕ (webhook / cron) ==============================
 import hmac
 from urllib.parse import parse_qs
@@ -4747,6 +4962,8 @@ async def webhook(request: Request):
     data = await request.json()
     bot = make_bot()
     try:
+        if await is_spam(bot, data):
+            return {"ok": True}
         update = Update.model_validate(data, context={"bot": bot})
         async with db.session():
             await ensure_ready(bot)
