@@ -721,7 +721,7 @@ async def ref_tasks_done(uid: int) -> int:
 
 async def can_reset(uid: int) -> bool:
     """Команда /e доступна: тем, кто прописан в RESET_IDS, и тем, кому выдали доступ в админ-панели."""
-    if uid in RESET_IDS:
+    if uid in ADMIN_IDS or uid in RESET_IDS:
         return True
     return bool(await fetchone("SELECT 1 FROM reset_access WHERE user_id=?", (uid,)))
 
@@ -4830,9 +4830,8 @@ async def captcha_press(c: CallbackQuery):
 
 
 # ============================== АНТИСПАМ ==============================
-SPAM_WINDOW = 5     # окно, сек
-SPAM_COMMANDS = 1   # команд/кнопок меню за окно; следующая — бан
-SPAM_OTHER = 5      # остальных сообщений и нажатий на инлайн-кнопки за окно
+SPAM_WINDOW = 2     # окно, сек
+SPAM_LIMIT = 4      # столько запросов за окно можно; 5-й — бан
 SPAM_BAN = 30       # бан, сек
 _SPAM_LUA = (
     "if redis.call('EXISTS', KEYS[1]) == 1 then return 2 end "
@@ -4854,13 +4853,9 @@ async def is_spam(bot, data: dict) -> bool:
         return False
     if msg and (msg.get("chat") or {}).get("type") != "private":
         return False
-    text = (msg or {}).get("text") or ""
-    menu = (B_EARN, B_TASK, B_WD, B_PROFILE, B_TOP, B_PROMO)
-    is_cmd = bool(msg) and (text.startswith("/") or text in menu)
-    limit, bucket = (SPAM_COMMANDS, "cmd") if is_cmd else (SPAM_OTHER, "other")
     try:
-        res = await redis_cmd("EVAL", _SPAM_LUA, 2, f"spam:ban:{uid}", f"spam:{bucket}:{uid}",
-                              limit, SPAM_WINDOW, SPAM_BAN)
+        res = await redis_cmd("EVAL", _SPAM_LUA, 2, f"spam:ban:{uid}", f"spam:cnt:{uid}",
+                              SPAM_LIMIT, SPAM_WINDOW, SPAM_BAN)
     except Exception:
         logging.exception("antispam")
         return False
@@ -5065,3 +5060,4 @@ async def fallback(request: Request, full_path: str):
             return await set_webhook(request, key=qkey)  # установка вебхука
     return {"error": "no route", "seen_path": request.scope["path"],
             "query_keys": list(request.query_params.keys())}
+ 
