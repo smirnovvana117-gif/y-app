@@ -4754,7 +4754,7 @@ def calc_score(uid: int, name: str, username, premium: bool, cap_ok: bool, cap_f
         else:
             add(-2 if cap_fail == 2 else -3, "ошибки в капче")
     if uid > NEW_ACCOUNT_ID:
-        add(-1, "молодой аккаунт")
+        add(-10, "молодой аккаунт")
     words = (name or "").lower().split()
     if EMOJI_RE.search(name or "") or (words and words[0] in COMMON_NAMES):
         add(-1, "типовое имя или эмодзи")
