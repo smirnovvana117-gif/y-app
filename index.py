@@ -71,16 +71,8 @@ from aiogram.types import (
 
 # ============================== КОНФИГ ==============================
 # =====================================================================
-#  ВПИШИ СВОИ ИНТЕГРАЦИИ И АДМИН ID ПРЯМО ЗДЕСЬ (между кавычками)
-#  Если оставить пустым — ключ возьмётся из переменных окружения Vercel.
-#  (Лучше хранить ключи в Environment Variables, а не в коде.)
+#  КЛЮЧЕЙ В КОДЕ НЕТ: все берутся из Environment Variables в Vercel.
 # =====================================================================
-FLYER_KEY = "FL-FavtRe-anVwAf-bJElIC-Notvln"       # Flyer (flyerhubs.com), тип ключа "tasks"
-FLOWLY_KEY = "db8f8fab9819a4d3960356e3fdb18a63"      # Flowly (flowly.guru)
-TGRASS_KEY = "cbeb8bcf1bf34662903006c20625d044"      # TGrass (tgrass.space)
-PIARFLOW_KEY = "pHNKdx0Mo8fxoWak79Y94ZfQ7MGWqXto"    # PiarFlow (piarflow.com)
-TRAFSLY_KEY = "at_6565f28f2dae10f48ff74133cfdd430e"     # Trafsly (токен бота at_... из @TrafslyBot)
-TRAFFY_KEY = "pk_live_iipu6bSNFs4PxIq9oF8he6trh8DUzqcL"      # Traffy (ключ pk_live_...)
 ADMIN_IDS = {619112100}  # ID админов через запятую, например {619112100, 123456789}
 
 # ---- СТАРЫЙ способ задания своего канала (необязательно) ----
@@ -129,14 +121,14 @@ FLOWLY_WEBHOOK_SECRET = key("FLOWLY_WEBHOOK_SECRET")  # ключ подписи 
 TURSO_URL = key("TURSO_URL") or key("TURSO_DATABASE_URL")      # libsql://имя-базы.turso.io
 TURSO_TOKEN = key("TURSO_TOKEN") or key("TURSO_AUTH_TOKEN")    # токен доступа к базе
 
-# если в коде пусто — берём из окружения
-FLYER_KEY = FLYER_KEY.strip() or key("FLYER_KEY")
-FLOWLY_KEY = FLOWLY_KEY.strip() or key("FLOWLY_KEY")
-TGRASS_KEY = TGRASS_KEY.strip() or key("TGRASS_KEY")
-PIARFLOW_KEY = PIARFLOW_KEY.strip() or key("PIARFLOW_KEY")
-TRAFSLY_KEY = TRAFSLY_KEY.strip() or key("TRAFSLY_KEY")
-TRAFFY_KEY = TRAFFY_KEY.strip() or key("TRAFFY_KEY")
-MGRAM_KEY = "6ce636a305e460ff462a6f0e9c1cdaedabdcd779901cfb3ea556d821b43066e6" or key("MGRAM_KEY")
+# ключи интеграций
+FLYER_KEY = key("FLYER_KEY")
+FLOWLY_KEY = key("FLOWLY_KEY")
+TGRASS_KEY = key("TGRASS_KEY")
+PIARFLOW_KEY = key("PIARFLOW_KEY")
+TRAFSLY_KEY = key("TRAFSLY_KEY")
+TRAFFY_KEY = key("TRAFFY_KEY")
+MGRAM_KEY = key("MGRAM_KEY")
 MGRAM_URL = "https://api.mgram.biz"
 OWN_CHANNEL_URL = OWN_CHANNEL_URL.strip() or key("OWN_CHANNEL_URL")
 OWN_CHANNEL_ID = norm_chat_id(OWN_CHANNEL_ID.strip() or key("OWN_CHANNEL_ID"))
@@ -1231,7 +1223,7 @@ async def check_unsubs(bot: Bot, budget: float = None) -> list:
         await section("Flyer", flyer())
     if TGRASS_KEY:
         await section("TGrass", tgrass())
-    await section("Flowly/PiarFlow/Trafsly/Traffy", ext())
+    await section("Flowly/PiarFlow/Trafsly/Traffy/MGRAM", ext())
     logging.info("unsub-check: %s", " | ".join(report))
     return report
 
@@ -1304,7 +1296,13 @@ async def handle_provider_hook(bot: Bot, provider: str, p: dict) -> int:
     elif provider == "mgram":
         if p.get("event") == "task.refunded":
             task = p.get("task") or {}
-            n += await _ext_unsub(bot, "mgram", int(p["user_id"]), "e.ext_id=?", (str(task.get("id")),))
+            uid = p.get("user_id") or task.get("user_id")
+            task_id = task.get("id") or p.get("task_id")
+            if uid and task_id:
+                n += await _ext_unsub(bot, "mgram", int(uid), "e.ext_id=?", (str(task_id),))
+            else:
+                # только названия полей: по ним видно, какой формат прислал MGRAM
+                logging.warning("mgram hook: нет user_id/task id, поля: %s / %s", list(p), list(task))
     elif provider == "flyer":
         data = p.get("data") or {}
         if p.get("type") == "new_status" and data.get("status") == "abort":
@@ -1583,7 +1581,8 @@ async def ext_post(url: str, headers: dict, payload: dict):
             data = await r.json(content_type=None)
             return r.status, (data if isinstance(data, dict) else {})
     except Exception as ex:
-        logging.warning("ext_post %s failed: %s", url, ex)
+        safe = re.sub(r"/bot\d+:[\w-]+", "/bot***", f"{url} {ex}")
+        logging.warning("ext_post failed: %s", safe)
         return 0, {}
 
 
@@ -3002,7 +3001,7 @@ async def a_close(c: CallbackQuery, state: FSMContext):
 @admin.message(Command("flyer"))
 async def a_flyer(m: Message):
     if not FLYER_KEY:
-        return await m.answer("❌ <b>FLYER_KEY не задан.</b>\nВпиши ключ в начале кода: <code>FLYER_KEY = \"FL-...\"</code>")
+        return await m.answer("❌ <b>FLYER_KEY не задан.</b>\nДобавь FLYER_KEY в Vercel → Settings → Environment Variables и сделай Redeploy.")
     me = await flyer_call("get_me", {})
     tasks = await flyer_call("get_tasks", {"user_id": m.from_user.id,
                                            "language_code": m.from_user.language_code or "ru",
@@ -3035,7 +3034,7 @@ async def a_flyerdbg(m: Message):
 async def a_flowly(m: Message):
     """Диагностика Flowly: сырой ответ /offers для тебя."""
     if not FLOWLY_KEY:
-        return await m.answer("❌ <b>FLOWLY_KEY не задан.</b>\nВпиши ключ в начале кода: <code>FLOWLY_KEY = \"...\"</code>")
+        return await m.answer("❌ <b>FLOWLY_KEY не задан.</b>\nДобавь FLOWLY_KEY в Vercel → Settings → Environment Variables и сделай Redeploy.")
     tgu = m.from_user
     code, data = await ext_post(f"{FLOWLY_URL}/offers", _flowly_headers(),
                                 {"tg_user_id": tgu.id, "lang": tgu.language_code or "ru",
@@ -3047,7 +3046,7 @@ async def a_flowly(m: Message):
 @admin.message(Command("tgrass"))
 async def a_tgrass(m: Message):
     if not TGRASS_KEY:
-        return await m.answer("❌ <b>TGRASS_KEY не задан.</b>\nВпиши ключ в начале кода: <code>TGRASS_KEY = \"...\"</code>")
+        return await m.answer("❌ <b>TGRASS_KEY не задан.</b>\nДобавь TGRASS_KEY в Vercel → Settings → Environment Variables и сделай Redeploy.")
     data = await tgrass_offers(m.from_user)
     text = html.escape(json.dumps(data, ensure_ascii=False, indent=1)[:2500])
     await m.answer(f"🌿 <b>TGrass /{TGRASS_ENDPOINT} (для тебя)</b>\n<pre>{text}</pre>")
