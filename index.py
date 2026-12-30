@@ -3,7 +3,10 @@
 Реферальный бот со звёздами — версия для Vercel (webhook + хранение базы в Redis/Upstash).
 Работает через api/index.py (FastAPI). Локально не запускается (нет polling).
 
-Flowly 27. Окно MGram ОП (установи максимум 5 в самом MGram) → TGrass → свои.
+ВНИМАНИЕ. Первый рабочий запуск для StarsFlowlyBot заменяет старую базу Flowly
+в DB_KEY чистой базой. Настройки, балансы и заявки прежней версии не переносятся.
+Не применяйте эту сборку для обновления другого проекта.
+Flowly 29. Окно MGram ОП (установи максимум 5 в самом MGram) → TGrass → свои.
 MGRAM_KEY нужен и для сверки ОП, и для отдельных заданий. При входе не вызываем /tasks.
 Без task_ids метод /tasks/check показывает последний список, если MGram его передал.
 Последний список может не содержать автоматическую ОП. При no_list продолжаем без второго списка.
@@ -30,7 +33,7 @@ OWN_BOT_1_URL, OWN_BOT_1_TOKEN и аналогично до 7. Использу�
 ШТРАФ ЗА ОТПИСКУ: штраф получает сам пользователь. Пригласивший штрафуется ТОЛЬКО если ему
 уже была выдана награда за этого реферала (теряет ровно столько, сколько получил). Если награду
 не выдавали — пригласивший не штрафуется, но награда за этого реферала больше не выдаётся.
-Отписка от канала Flyer в заданиях тоже штрафуется (проверка по cron).
+Отписка от обычного задания штрафует только исполнителя.
 Размер награды можно задать индивидуально (админ-панель → Пользователи).
 
 КАК ДОБАВИТЬ СВОЙ КАНАЛ В ОКНО ПОДПИСКИ:
@@ -565,6 +568,11 @@ async def init_db():
     CREATE TABLE IF NOT EXISTS ticket_messages(
         id INTEGER PRIMARY KEY AUTOINCREMENT,ticket_id INTEGER,staff INTEGER,body TEXT);
     CREATE INDEX IF NOT EXISTS ticket_conversation ON ticket_messages(ticket_id,id);
+    CREATE TABLE IF NOT EXISTS notices(
+        id INTEGER PRIMARY KEY AUTOINCREMENT, recipient INTEGER NOT NULL, ref INTEGER,
+        body TEXT, amount INTEGER, attempts INTEGER DEFAULT 0, due INTEGER DEFAULT 0);
+    CREATE INDEX IF NOT EXISTS notices_due ON notices(due);
+    CREATE TABLE IF NOT EXISTS registered_sponsors(url TEXT PRIMARY KEY);
     CREATE TABLE IF NOT EXISTS task_watch(user_id INTEGER,src TEXT,row_id INTEGER,due INTEGER,expires INTEGER,
         PRIMARY KEY(user_id,src,row_id));
     CREATE INDEX IF NOT EXISTS task_watch_due ON task_watch(due);
@@ -606,7 +614,7 @@ async def init_db():
     await db.execute("CREATE INDEX IF NOT EXISTS idx_books_group ON users(created_at DESC,id DESC)")
     await db.execute("CREATE INDEX IF NOT EXISTS idx_cases_status ON tickets(status,id)")
     await db.execute("CREATE INDEX IF NOT EXISTS idx_pending_time ON withdrawals(status,created_at)")
-    await db.execute("UPDATE users SET ref_due=1 WHERE ref_wait=1 AND ref_paid=0 AND ref_penalized=0")
+
     await db.execute("CREATE INDEX IF NOT EXISTS wd_pending_idx ON withdrawals(user_id,status)")
     await db.execute("CREATE INDEX IF NOT EXISTS ref_parent_idx ON users(referrer_id)")
     # окно обязательной подписки: один раз сбрасываем всем старым пользователям — теперь окно покажут и им
@@ -1168,10 +1176,10 @@ async def pricing():
     return read("star_cost"), {p: read("rate_"+p)*pct for p, (_,pct) in PARTNERS.items() if p!="mgram"}
 
 
-def ref_budget(net, paid, cost, cap):
+def ref_budget(net, paid, cost, cap, margin=MARGIN_UNITS):
     if not cost:
         return 0
-    left = max(0, (net-MARGIN_UNITS)//cost - paid)
+    left = max(0, (net-margin)//cost - paid)
     budget = min(left, cents(cap))
     return next((tier for tier in (300,150,100) if tier <= budget), 0)
 
@@ -1230,7 +1238,8 @@ FINANCE_ROWS = """
 
 async def revenue(uid):
     return await fetchone(f"""
-        SELECT COUNT(CASE WHEN provider!='own_bot' AND net_units>0 AND COALESCE(penalized,0)=0 THEN 1 END) n,
+        SELECT COUNT(CASE WHEN provider='own_bot' THEN 1 END) own_bots,
+               COUNT(CASE WHEN provider!='own_bot' AND net_units>0 AND COALESCE(penalized,0)=0 THEN 1 END) n,
                COALESCE(SUM(CASE WHEN COALESCE(penalized,0)=0 THEN net_units ELSE 0 END),0) net,
                COALESCE(SUM(task_cents),0) paid
         FROM ({FINANCE_ROWS}) WHERE user_id=?""", (uid,))
@@ -1256,32 +1265,79 @@ async def try_pay_referrer(bot, uid, exhausted=False):
     score = None
     data = await revenue(uid)
     cost, _ = await pricing()
-    need = MARGIN_UNITS+(100+data["paid"])*cost if a["ext"]>=5 else await bonus_target(parent,data["paid"])
+    margin=MARGIN_UNITS
+    if data["own_bots"]==7 and a["own"]==7 and not a["ext"] and u["gate_target"]==7:
+        # Семь разных проверенных собственных ботов. Сохраняем индивидуальный порог.
+        margin=4500
+        target=await revenue_target(parent)
+        if target==20500 and parent["ref_rub_custom"] is None:
+            target=20000
+        need=max(target,margin+(100+data["paid"])*cost)
+    else:
+        need = MARGIN_UNITS+(100+data["paid"])*cost if a["ext"]>=5 else await bonus_target(parent,data["paid"])
     cap = await ref_reward_for(parent)
     details = f"При входе от интеграций: {a['ext']}, своих: {a['own']}. Заданий после входа: {a['tasks']}"
-    award = ref_budget(data["net"], data["paid"], cost, cap)
+    award = ref_budget(data["net"], data["paid"], cost, cap, margin)
     waiting = await pending_gate_mg(uid)
-    if waiting or data["net"] < need or not award:
+    max_award=next((x for x in (300,150,100) if x<=cents(cap)),0)
+    if (waiting and award<max_award) or data["net"] < need or not award:
         await run("UPDATE users SET ref_wait=1, ref_due=?, score=?, score_info=? WHERE id=?",
                   (int(not cost), score, ("MGram: " if waiting else "")+details, uid))
         return
     amount = award / 100
-    cur, _ = await db.batch([
+    cur, _, receipt = await db.batch([
         ("UPDATE users SET ref_paid=1, ref_wait=0, ref_due=0, ref_paid_amount=?, ref_new_cents=?, score=?, score_info=? "
          "WHERE id=? AND ref_paid=0 AND ref_penalized=0 AND referrer_id=? AND gate_ok=1",
          (amount, award, score, details, uid, parent["id"])),
         ("UPDATE users SET balance=ROUND(balance+?,8), earned=ROUND(earned+?,8) WHERE id=? AND changes()=1",
-         (amount, amount, parent["id"]))])
-    if cur.rowcount:
-        title=f"✅ Пользователь {uref(u)}" if goal else f"✅ Пользователь {uref(u)} подписался на спонсоров!"
-        text=f"{title}\n\nТы получаешь {fmt(amount)} ⭐"
-        if award==300:
-            await notify_referrer(bot,parent["id"],text)
-        else:
-            try:
-                await bot.send_message(parent["id"],text,reply_markup=help_button(uid))
-            except Exception:
-                await notify_referrer(bot,parent["id"],text)
+         (amount, amount, parent["id"])),
+        ("INSERT INTO notices(recipient,ref,amount) SELECT ?,?,? WHERE changes()=1",
+         (parent["id"],uid,award))])
+    if cur.rowcount and receipt.rowcount:
+        await deliver_notice(bot,receipt.lastrowid)
+
+
+async def deliver_notice(bot,nid):
+    row=await fetchone("SELECT * FROM notices WHERE id=?",(nid,))
+    if not row:
+        return
+    text=row["body"]
+    opts={}
+    if row["ref"] is not None:
+        uid=row["ref"]
+        u=await get_user(uid)
+        if (not u or u["referrer_id"]!=row["recipient"] or not u["ref_paid"]
+                or u["ref_penalized"] or u["ref_new_cents"]!=row["amount"]):
+            await run("DELETE FROM notices WHERE id=?",(nid,))
+            return
+        title=f"✅ Пользователь {uref(u)}"
+        if not u["gate_job_goal"]:
+            title+=" подписался на спонсоров!"
+        text=f"{title}\n\nНачислено: +{fmt(row['amount']/100)} ⭐"
+        if row["amount"]<300:
+            opts["reply_markup"]=help_button(uid)
+    try:
+        await asyncio.wait_for(bot.send_message(row["recipient"],text,**opts),5)
+    except Exception as exc:
+        delay=max(min(21600,60*2**min(9,row["attempts"])),int(getattr(exc,"retry_after",0) or 0))
+        logging.warning("notice %s: %s",nid,type(exc).__name__)
+        await run("UPDATE notices SET attempts=attempts+1,due=? WHERE id=?",
+                  (int(time.time())+delay,nid))
+        return
+    await run("DELETE FROM notices WHERE id=?",(nid,))
+
+
+async def task_notice(bot,uid,text):
+    cur=await run("INSERT INTO notices(recipient,body) VALUES(?,?)",(uid,text))
+    await deliver_notice(bot,cur.lastrowid)
+
+
+async def retry_notices(bot,limit=5):
+    end=time.monotonic()+3
+    for row in await fetchall("SELECT id FROM notices WHERE due<=? ORDER BY due,id LIMIT ?",(int(time.time()),limit)):
+        if time.monotonic()>=end:
+            break
+        await deliver_notice(bot,row["id"])
 
 
 async def after_task_done(bot: Bot, uid: int, reward: float):
@@ -1390,7 +1446,7 @@ async def apply_unsub_penalty(bot: Bot, uid: int, link: str, table: str, where: 
             conn.execute(f"UPDATE {table} SET recovered_cents=? WHERE ({where}) AND user_id=?",
                          (direct["recovered"],*args,uid))
         rid = user_row["referrer_id"]
-        if rid and rid!=uid and not user_row["ref_penalized"]:
+        if action["from_gate"] and rid and rid!=uid and not user_row["ref_penalized"]:
             conn.execute("UPDATE users SET ref_penalized=1, ref_wait=0, ref_due=0 WHERE id=?", (uid,))
             if user_row["ref_paid"] and conn.execute("SELECT 1 FROM users WHERE id=?", (rid,)).fetchone():
                 amount = user_row["ref_paid_amount"] or legacy
@@ -1575,11 +1631,10 @@ async def _auto_complete(bot: Bot, uid: int, src: str, table: str, row, reward_k
     reward = await record_action(table, row, uid, False)
     if reward is None:
         return 0
+    receipt=await run("INSERT INTO notices(recipient,body) VALUES(?,?)",
+                      (uid,f"✅ Задание выполнено!\nНачислено: +{fmt(reward)} ⭐"))
     await try_pay_referrer(bot, uid)
-    try:
-        await bot.send_message(uid, f"{CHECK_E} Задание выполнено!\nПолучено: +{fmt(reward)} {STAR}")
-    except Exception:
-        pass
+    await deliver_notice(bot,receipt.lastrowid)
     return 1
 
 
@@ -1746,12 +1801,54 @@ async def ensure_own_channel():
 _READY = False
 
 
+async def initialize_generation(username):
+    """Только прежняя рабочая база StarsFlowlyBot. Подмена снимка под блокировкой Redis."""
+    conn=db._need()
+    tables={r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+    reset=False
+    if tables and "flowly_generation" not in tables:
+        if not {"users","settings","ext_tasks","withdrawals","gate_items","tickets","penalty_log"} <= tables:
+            raise RuntimeError("Неизвестная база, сброс отменён")
+        v=conn.execute("SELECT value FROM settings WHERE key='schema_v'").fetchone()
+        if (username.lower()!="starsflowlybot" or os.getenv("VERCEL_ENV","production")!="production"
+                or not v or str(v[0]) not in ("25","26","27","28")):
+            raise RuntimeError("Не совпадают бот, версия или окружение. База сохранена.")
+        # Номера старых кнопок не должны совпасть с новыми заявками и заданиями.
+        counters=list(conn.execute("SELECT name,seq FROM sqlite_sequence"))
+        tmp=sqlite3.connect(":memory:",isolation_level=None)
+        tmp.row_factory=sqlite3.Row
+        db.conn=tmp
+        try:
+            await init_db()
+            for name,seq in counters:
+                if name in tables:
+                    tmp.execute("INSERT INTO sqlite_sequence(name,seq) VALUES(?,?)",(name,seq))
+            tmp.execute("CREATE TABLE flowly_generation(version INTEGER PRIMARY KEY)")
+            tmp.execute("INSERT INTO flowly_generation VALUES(29)")
+            snapshot=tmp.serialize()
+        finally:
+            db.conn=conn
+            tmp.close()
+        conn.deserialize(snapshot)
+        # Зафиксировать изменение, даже если номера схем совпали.
+        conn.execute("UPDATE flowly_generation SET version=29")
+        _SET_CACHE.clear()
+        reset=True
+    if not tables:
+        conn.execute("CREATE TABLE flowly_generation(version INTEGER PRIMARY KEY)")
+        conn.execute("INSERT INTO flowly_generation VALUES(29)")
+    await init_db()
+    if reset:
+        logging.warning("flowly-29: создана чистая база StarsFlowlyBot")
+    await register_reserves()
+
+
 async def ensure_ready(bot: Bot):
     global BOT_USERNAME
-    await init_db()  # дешёвая проверка схемы: база каждый раз загружается из Redis
-    await ensure_own_channel()
     if not BOT_USERNAME:
         BOT_USERNAME = (await bot.get_me()).username
+    await initialize_generation(BOT_USERNAME)
+    await ensure_own_channel()
 
 
 # ============================== FLYER ==============================
@@ -2137,6 +2234,9 @@ async def mg_offer(uid, t):
 
 
 async def next_mgram(tgu):
+    if tgu and MGRAM_KEY:
+        # После /tasks последний список уже может быть обычным заданием.
+        await run("UPDATE users SET op_read=1 WHERE id=? AND op_read=-1",(tgu.id,))
     for t in await mgram_tasks(tgu):
         row = await mg_offer(tgu.id,t)
         if row and await mg_task_reward(row["mg_quote"]):
@@ -2211,12 +2311,12 @@ async def mg_settle(bot, uid, rows):
     for row in rows:
         t = answers.get(str(row["ext_id"])) or {}
         rid = row["id"]
-        next_due = retry if row["mg_payout"]=="verifying" else int(time.time())+21600
+        next_due = int(time.time())+21600 if row["mg_payout"]=="paid" else retry
         await run("UPDATE ext_tasks SET mg_due=? WHERE id=?", (next_due,rid))
         if t.get("status")=="refunded":
             await apply_unsub_penalty(bot,uid,row["link"],"ext_tasks","id=?",(rid,))
             continue
-        if row["mg_payout"]!="verifying":
+        if row["mg_payout"] not in ("verifying","none"):
             continue
         if t.get("status") in ("expired","unavailable") or (t.get("status")=="completed" and t.get("payout")=="none"):
             await run("UPDATE ext_tasks SET mg_payout='none' WHERE id=? AND mg_payout='verifying'",(rid,))
@@ -2227,13 +2327,13 @@ async def mg_settle(bot, uid, rows):
         award = 0 if row["from_gate"] or row["task_cents"] else DEFAULT_TASK_REWARD
         cur,_,_ = await db.batch([
             ("UPDATE ext_tasks SET mg_payout='paid',mg_earned=?,net_units=?,task_cents=COALESCE(task_cents,0)+? "
-             "WHERE id=? AND user_id=? AND status='done' AND mg_payout='verifying' AND penalized=0",
+             "WHERE id=? AND user_id=? AND status='done' AND mg_payout IN ('verifying','none') AND penalized=0",
              (earned,earned*(await mg_percent()),cents(award),rid,uid)),
             ("UPDATE users SET balance=ROUND(balance+?,8),earned=ROUND(earned+?,8),ref_due=1 "
              "WHERE id=? AND changes()=1",(award,award,uid)),
             ("UPDATE ext_tasks SET mg_due=? WHERE id=? AND mg_payout='paid'",(retry,rid))])
         if cur.rowcount and award:
-            await notify_referrer(bot,uid,f"✅ Задание подтверждено. Начислено {fmt(award)} ⭐.")
+            await task_notice(bot,uid,f"✅ Задание подтверждено. Начислено {fmt(award)} ⭐.")
     await try_pay_referrer(bot,uid)
 
 
@@ -2242,7 +2342,7 @@ async def mg_recheck(bot, budget):
         return 0,"нет ключа"
     until = time.monotonic()+budget
     users = await fetchall("SELECT user_id, MIN(mg_due) due FROM ext_tasks WHERE provider='mgram' "
-        "AND status='done' AND penalized=0 AND mg_payout IN ('verifying','paid') "
+        "AND status='done' AND penalized=0 AND mg_payout IN ('verifying','none','paid') "
         "AND day>=date('now','-9 days') AND mg_due<=? GROUP BY user_id ORDER BY due LIMIT 20",(int(time.time()),))
     count=0
     for item in users:
@@ -2250,7 +2350,7 @@ async def mg_recheck(bot, budget):
             break
         uid=item["user_id"]
         rows=await fetchall("SELECT * FROM ext_tasks WHERE user_id=? AND provider='mgram' AND status='done' "
-                "AND penalized=0 AND mg_payout IN ('verifying','paid') AND day>=date('now','-9 days') "
+                "AND penalized=0 AND mg_payout IN ('verifying','none','paid') AND day>=date('now','-9 days') "
                 "AND mg_due<=? ORDER BY mg_due LIMIT 50",(uid,int(time.time())))
         await mg_settle(bot,uid,rows)
         count+=len(rows)
@@ -2717,23 +2817,37 @@ for _slot in range(1,8):
         RESERVE_SPONSORS = (("bot", _url, ""),) + RESERVE_SPONSORS
 
 
+async def register_reserves():
+    # Реестр не даёт повторно создать удалённого или выключенного админом спонсора.
+    for kind,url,chat in RESERVE_SPONSORS:
+        if not sponsor_enabled(url):
+            continue
+        tag=url.lower().rstrip("/")
+        await db.batch([
+            ("INSERT OR IGNORE INTO registered_sponsors(url) VALUES(?)",(tag,)),
+            ("INSERT INTO tasks(kind,url,chat_id,reward,active,gate) SELECT ?,?,?,?,1,2 "
+             "WHERE changes()=1 AND NOT EXISTS (SELECT 1 FROM tasks WHERE gate IN (1,2) AND lower(rtrim(url,'/'))=?)",
+             (kind,url,chat,DEFAULT_TASK_REWARD,tag))])
+
+
 async def gate_reserve_items(uid: int, need: int, used_links: set):
-    out = []
-    for kind, url, chat in RESERVE_SPONSORS:
-        if len(out) >= need:
+    if need<=0:
+        return []
+    await register_reserves()
+    available=await fetchall("SELECT * FROM tasks t WHERE gate=2 AND active=1 AND NOT EXISTS "
+        "(SELECT 1 FROM user_tasks a WHERE a.task_id=t.id AND a.user_id=? AND a.status='done') ORDER BY id",(uid,))
+    allowed={url for kind,url,chat in RESERVE_SPONSORS}
+    available=[r for r in available if r["url"] in allowed and sponsor_enabled(r["url"])]
+    bots=[r for r in available if r["kind"]=="bot"]
+    random.shuffle(bots)
+    out=[]
+    for t in bots+[r for r in available if r["kind"]!="bot"]:
+        link=t["url"].lower().rstrip("/")
+        if link not in used_links:
+            out.append(("own",t))
+            used_links.add(link)
+        if len(out)==need:
             break
-        if url.lower().rstrip("/") in used_links or not sponsor_enabled(url):
-            continue
-        t = await fetchone("SELECT * FROM tasks WHERE url=? AND gate=2", (url,))
-        if not t:
-            await run("INSERT INTO tasks(kind,url,chat_id,reward,active,gate) VALUES(?,?,?,?,1,2)",
-                      (kind, url, chat, DEFAULT_TASK_REWARD))
-            t = await fetchone("SELECT * FROM tasks WHERE url=? AND gate=2", (url,))
-        if not t["active"] or await fetchone(
-                "SELECT 1 FROM user_tasks WHERE user_id=? AND task_id=? AND status='done'", (uid, t["id"])):
-            continue
-        out.append(("own", t))
-        used_links.add(url.lower().rstrip("/"))
     return out
 
 
@@ -2744,6 +2858,7 @@ async def gate_own_items(uid: int):
         if not await fetchone("SELECT 1 FROM user_tasks WHERE user_id=? AND task_id=? AND status='done'",
                               (uid, t["id"])):
             out.append(t)
+    random.shuffle(out)
     return out
 
 
@@ -2828,8 +2943,15 @@ async def gate_show(bot: Bot, tgu, chat_id: int) -> bool:
             return False
         op=await import_mgram_list(uid,target)
         if op is None:
+            # Пока не выдано обычное задание, повторно читаем последний список ОП.
+            await asyncio.sleep(.35)
+            try:
+                op=await asyncio.wait_for(import_mgram_list(uid,target),3.5)
+            except asyncio.TimeoutError:
+                op=None
+        if op is None:
             # При неизвестном результате не приписываем человеку доход или подписки MGram.
-            await run("UPDATE users SET op_read=1 WHERE id=?",(uid,))
+            await run("UPDATE users SET op_read=-1 WHERE id=?",(uid,))
             op=[]
         target=await gate_limit(uid)
         a=await activity(uid)
@@ -3023,7 +3145,9 @@ USERNAME_RE = re.compile(r"^@?([A-Za-z][A-Za-z0-9_]{4,31})$")
 async def cmd_start(m: Message, command: CommandObject, state: FSMContext):
     await state.clear()
     u, is_new = await get_or_create_user(m.from_user, command.args)
-    if not is_new and command.args and u["fresh"] and not u["referrer_id"]:
+    if (not is_new and command.args and not u["referrer_id"] and not u["ref_paid"]
+            and not u["ref_penalized"] and (u["fresh"] or (not u["gate_ok"] and not u["gate_target"]
+            and not u["earned"] and not await fetchone("SELECT 1 FROM done_tasks WHERE user_id=?",(u["id"],))))):
         # аккаунт был сброшен командой /e — переход по ссылке снова делает его рефералом
         r = await fetchone("SELECT id FROM users WHERE ref_code=?", (command.args,))
         if r and r["id"] != u["id"]:
@@ -3083,6 +3207,7 @@ async def cmd_reset(m: Message, state: FSMContext):
     # gate_n (выбор числа спонсоров) и индивидуальные настройки при сбросе НЕ трогаем
     await db.execute("UPDATE users SET balance=0, earned=0, withdrawn=0, referrer_id=NULL, ref_paid=0, "
                      "ref_penalized=0, ref_paid_amount=0, cap_ok=0, cap_fail=0, score=NULL, score_info=NULL, ref_empty=0, gate_job_goal=0, op_read=0, gate_target=0, gate_poll_at=0, gate_until=0, gate_welcome=0, mg_shown=0, ref_recovered_cents=0, ref_due=0, ref_new_cents=0, ref_wait=0, gate_ok=0, young_told=0, fresh=1 WHERE id=?", (uid,))
+    await run("DELETE FROM notices WHERE ref=? OR recipient=?",(uid,uid))
     for table in ("user_tasks", "flyer_tasks", "tgrass_tasks", "ext_tasks", "promo_uses", "gate_items", "task_watch"):
         await db.execute(f"DELETE FROM {table} WHERE user_id=?", (uid,))
     await db.commit()
@@ -3170,8 +3295,8 @@ async def show_done(c: CallbackQuery, reward, is_channel: bool):
                  f"В противном случае, ты получишь штраф или блокировку аккаунта.")
     try:
         await c.message.edit_text(text, reply_markup=None)
-    except TelegramBadRequest:
-        await c.message.answer(text)
+    except Exception:
+        await task_notice(c.bot,c.from_user.id,text)
     await send_task(c.message, c.from_user.id, lang=c.from_user.language_code, tgu=c.from_user)
 
 
@@ -3964,13 +4089,13 @@ async def help_open(m: Message,state:FSMContext):
     await state.clear()
     if m.chat.type!="private":
         return await m.answer("Открой /support в личном чате с ботом.")
-    logging.warning("flowly-27 support handler")
+    logging.warning("flowly-29 support handler")
     try:
         text,markup=await help_list(m.from_user.id)
         await m.answer(text,reply_markup=markup)
-        logging.warning("flowly-27 support sent")
+        logging.warning("flowly-29 support sent")
     except Exception as exc:
-        logging.error("flowly-27 support failed %s",type(exc).__name__)
+        logging.error("flowly-29 support failed %s",type(exc).__name__)
         await m.answer("Не удалось открыть список обращений. Связаться с поддержкой можно здесь " + HELP_LINK)
 
 
@@ -4361,7 +4486,7 @@ async def rates_panel(c: CallbackQuery, state: FSMContext):
     lines += [f"\nСвои боты: {own['launches']} проверок доступа у {own['people']} чел. "
               f"По 5 разных ботов: {own['sets']} чел.",
               f"Включено по 0,29 ₽: ≈{summary.get('own_bot',{'net':0})['net']/10000:.2f} ₽. Оплата запуска не подтверждена."]
-    lines += ["\nБонусы: 1 / 1,5 / 3 ⭐. Резерв 0,50 ₽. За отдельное задание 0,25 ⭐. Тарифы вводи до комиссий.",
+    lines += ["\nБонусы: 1 / 1,5 / 3 ⭐. Резерв 0,50 ₽, при 7 своих ботах 0,45 ₽. За отдельное задание 0,25 ⭐. Тарифы вводи до комиссий.",
               "Это оценка по подтверждениям, без сверки с фактическими поступлениями. "
               "Штрафы не прибавляются к доходу. Промокоды, ручные начисления, прочие сервисы и расходы не учтены."]
     lines.append(await mg_summary())
@@ -4859,9 +4984,12 @@ async def wd_paid(c: CallbackQuery):
         return await c.answer("Автоотмена из-за штрафа. Не выплачивать!",show_alert=True)
     if not w or w["status"] != "pending":
         return await c.answer("Заявка уже обработана", show_alert=True)
-    cur,_ = await db.batch([
+    receipt=(f"📥 <b>Заявка на вывод #{w['id']}</b>\nПолучатель: {esc(w['recipient'])}\n"
+             f"Количество: {esc(w['gift'])}\n\nСтатус: ✅ Выплата одобрена")
+    cur,_,notice = await db.batch([
         ("UPDATE withdrawals SET status='paid' WHERE id=? AND status='pending'",(w["id"],)),
-        ("UPDATE users SET withdrawn=withdrawn+? WHERE id=? AND changes()=1",(w["amount"],w["user_id"]))])
+        ("UPDATE users SET withdrawn=withdrawn+? WHERE id=? AND changes()=1",(w["amount"],w["user_id"])),
+        ("INSERT INTO notices(recipient,body) SELECT ?,? WHERE changes()=1",(w["user_id"],receipt))])
     if not cur.rowcount:
         return await c.answer("Заявка уже обработана", show_alert=True)
     text=await wd_admin_text(w,"✅ Выплата отмечена как выполненная.")
@@ -4869,13 +4997,8 @@ async def wd_paid(c: CallbackQuery):
     await remove_withdrawal_posts(c.bot,w["id"],text,True)
     await update_post(c.bot,w["id"],text,skip=(c.message.chat.id,c.message.message_id))
     await c.answer("Готово ✅")
-    try:
-        await c.bot.send_message(
-            w["user_id"],
-            f"📥 <b>Заявка на вывод #{w['id']}</b>\nПолучатель: {esc(w['recipient'])}\n"
-            f"Количество: {esc(w['gift'])}\n\nСтатус: ✅ Выплата одобрена")
-    except Exception:
-        pass
+    if notice.rowcount:
+        await deliver_notice(c.bot,notice.lastrowid)
     if POST_PAYOUTS_TO_CHANNEL:
         try:
             await c.bot.send_message(
@@ -5355,7 +5478,14 @@ async def a_user_amount(m: Message, state: FSMContext):
         return await m.answer("❌ Введи число больше нуля", reply_markup=kb(A_BACK))
     d = await state.get_data()
     if d["sign"] > 0:
-        await run("UPDATE users SET balance=balance+?, earned=earned+? WHERE id=?", (v, v, d["uid"]))
+        if not math.isfinite(v):
+            return await m.answer("❌ Введи число больше нуля", reply_markup=kb(A_BACK))
+        _,notice=await db.batch([
+            ("UPDATE users SET balance=balance+?, earned=earned+? WHERE id=?", (v,v,d["uid"])),
+            ("INSERT INTO notices(recipient,body) SELECT ?,? WHERE changes()=1",
+             (d["uid"],f"✅ На твой баланс начислено +{fmt(v)} ⭐"))])
+        if notice.rowcount:
+            await deliver_notice(m.bot,notice.lastrowid)
     else:
         await run("UPDATE users SET balance=MAX(0, balance-?) WHERE id=?", (v, d["uid"]))
     await state.clear()
@@ -6080,7 +6210,7 @@ REQUIRED_COLUMNS["ext_tasks"]["net_percent"]="INTEGER"
 REQUIRED_COLUMNS["users"].update({"op_read":"INTEGER DEFAULT 0","gate_target":"INTEGER DEFAULT 0","gate_poll_at":"INTEGER DEFAULT 0",
                                   "gate_until":"INTEGER DEFAULT 0","gate_welcome":"INTEGER DEFAULT 0"})
 REQUIRED_COLUMNS["users"]["gate_job_goal"]="INTEGER DEFAULT 0"
-SCHEMA_V="27"
+SCHEMA_V="29"
 
 # ---------- Капча ----------
 CAPTCHA = (("🍎", "яблоко"), ("🚗", "машину"), ("🐶", "собаку"), ("⚽", "мяч"),
@@ -6151,7 +6281,7 @@ async def is_spam(bot, data: dict) -> bool:
     if msg and (msg.get("chat") or {}).get("type") != "private":
         return False
     try:
-        res = await redis_cmd("EVAL", _SPAM_LUA, 2, f"spam:ban:{uid}", f"spam:cnt:{uid}",
+        res = await redis_cmd("EVAL", _SPAM_LUA, 2, f"{DB_KEY}:29:ban:{uid}", f"{DB_KEY}:29:cnt:{uid}",
                               SPAM_LIMIT, SPAM_WINDOW, SPAM_BAN)
     except Exception:
         logging.exception("antispam")
@@ -6240,7 +6370,7 @@ def same(a: str, b: str) -> bool:
     return bool(a) and bool(b) and hmac.compare_digest(a.encode(), b.encode())
 
 
-BUILD_TAG="flowly-27"
+BUILD_TAG="flowly-29"
 
 
 @app.get("/api/version")
@@ -6255,22 +6385,22 @@ async def webhook(request: Request):
     if not WEBHOOK_SECRET or not same(request.headers.get("x-telegram-bot-api-secret-token", ""),
                                         WEBHOOK_SECRET):
         reason="missing_env" if not WEBHOOK_SECRET else ("missing_header" if not request.headers.get("x-telegram-bot-api-secret-token") else "mismatch")
-        logging.warning("flowly-27 webhook rejected reason=%s",reason)
+        logging.warning("flowly-29 webhook rejected reason=%s",reason)
         raise HTTPException(403, "bad secret")
     data = await request.json()
     support_request=((data.get("message") or {}).get("text") or "").split("@")[0].strip()=="/support"
     if support_request:
-        logging.warning("flowly-27 support received")
+        logging.warning("flowly-29 support received")
     bot = make_bot()
     try:
         if await is_spam(bot, data):
-            if support_request: logging.warning("flowly-27 support rate limited")
+            if support_request: logging.warning("flowly-29 support rate limited")
             return {"ok": True}
         update = Update.model_validate(data, context={"bot": bot})
         async with db.session():
             await ensure_ready(bot)
             await dp.feed_update(bot, update)
-            if support_request: logging.warning("flowly-27 support dispatch finished")
+            if support_request: logging.warning("flowly-29 support dispatch finished")
             await check_unsubs_if_due(bot)
     except DBBusy:
         raise HTTPException(503, "db busy")  # Telegram повторит этот апдейт позже
@@ -6319,6 +6449,7 @@ async def cron(request: Request):
             report = await check_unsubs(bot, budget=CRON_BUDGET)
             await pay_pending_refs(bot)
             reminders=await pending_reminders(bot)
+            await retry_notices(bot)
     except DBBusy:
         raise HTTPException(503, "db busy")
     finally:
@@ -6430,4 +6561,5 @@ async def check_unsubs_if_due(bot):
     await pay_pending_refs(bot)
     await _old_check_unsubs_if_due(bot)
     await pending_reminders(bot,limit=1)
+    await retry_notices(bot,1)
 
