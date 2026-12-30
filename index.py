@@ -5181,7 +5181,7 @@ GATE_TOTAL = 5           # всего спонсоров в окне подпи�
 MY_SPONSORS = 3          # моих спонсоров максимум (только вместо недостающих от интеграций)
 MIN_INTEG = 2            # минимум от интеграций для полной награды
 REWARD_BASE = 1.0        # подписки только на моих (или меньше 5 всего)
-BOT_SCORE = 3            # баллы «бота»: столько и выше — подозрительный, награда пополам
+BOT_SCORE = 3            # только пометка «подозрительный» в твоей заявке, награду не меняет
 # Полная награда (5 интеграций или 3 моих + 2 интеграции) — настройка «Награда за реферала» в админке (станет 2).
 
 
@@ -5288,23 +5288,14 @@ async def try_pay_referrer(bot, uid: int, exhausted: bool = False):
     score, details = None, "все спонсоры от интеграций, без проверки"
     if own:   # проверка только если был хотя бы один мой спонсор
         score, details = await bot_check(u, own)
-    suspect = score is not None and score >= BOT_SCORE
-    if suspect:
-        amount = round(amount / 2, 2)
     cur = await db.execute(
         "UPDATE users SET ref_paid=1, ref_paid_amount=?, ref_penalized=0, score=?, score_info=? "
         "WHERE id=? AND ref_paid=0", (amount, score, details, uid))
     if cur.rowcount == 0:
         return
     await credit(referrer["id"], amount)
-    if suspect:
-        text = (f"{WARN_E} <b>Реферал попал под подозрение</b>\n\n"
-                f"Аккаунт {uref(u)} похож на бота, поэтому награда за него снижена.\n\n"
-                f"Начислено: <b>{fmt(amount)}</b> {STAR}\n\n"
-                f'Не согласны? <a href="{SUPPORT_URL}">Напишите в поддержку</a>.')
-    else:
-        text = (f"{CHECK_E} Пользователь {uref(u)} подписался на спонсоров!\n\n"
-                f"Ты получаешь {fmt(amount)} {STAR}")
+    text = (f"{CHECK_E} Пользователь {uref(u)} подписался на спонсоров!\n\n"
+            f"Ты получаешь {fmt(amount)} {STAR}")
     await notify_referrer(bot, referrer["id"], text)
 
 
