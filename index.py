@@ -5177,24 +5177,25 @@ REQUIRED_COLUMNS["users"]["gate_shown_at"] = "INTEGER"
 if "_V2_PREV" not in globals():
     _V2_PREV = {"init_db": init_db, "wd_admin_text": wd_admin_text, "penalty": apply_unsub_penalty}
 
-MY_SPONSORS = 3          # сколько «моих» спонсоров нужно для оплаты
-INTEG_SPONSORS = 2       # сколько от интеграций для полной награды
-REWARD_BASE = 1.0        # 3 моих, от интеграций меньше двух
+GATE_TOTAL = 5           # всего спонсоров в окне подписки
+MY_SPONSORS = 3          # моих спонсоров максимум (только вместо недостающих от интеграций)
+MIN_INTEG = 2            # минимум от интеграций для полной награды
+REWARD_BASE = 1.0        # подписки только на моих (или меньше 5 всего)
 BOT_SCORE = 3            # баллы «бота»: столько и выше — подозрительный, награда пополам
-# Полная награда (3 моих + 2 интеграции) — настройка «Награда за реферала» в админке (станет 2).
+# Полная награда (5 интеграций или 3 моих + 2 интеграции) — настройка «Награда за реферала» в админке (станет 2).
 
 
-# ---------- разовая смена настроек: награда 2, от интеграций 2 ----------
+# ---------- разовая смена настроек: награда 2, спонсоров в окне 5 ----------
 async def init_db():
     await _V2_PREV["init_db"]()
-    if await fetchone("SELECT 1 FROM settings WHERE key='rules_v2'"):
+    if await fetchone("SELECT 1 FROM settings WHERE key='rules_v3'"):
         return
-    for k, v in (("ref_reward", "2"), ("gate_max", str(INTEG_SPONSORS)), ("rules_v2", "1")):
+    for k, v in (("ref_reward", "2"), ("gate_max", str(GATE_TOTAL)), ("rules_v3", "1")):
         await run("INSERT OR REPLACE INTO settings(key,value) VALUES(?,?)", (k, v))
     _SET_CACHE.clear()
 
 
-# ---------- окно подписки: 3 моих + 2 от интеграций ----------
+# ---------- окно подписки: сначала интеграции, мои только вместо недостающих ----------
 async def gate_show(bot, tgu, chat_id: int) -> bool:
     me = await get_user(tgu.id)
     if me and not me["cap_ok"] and tgu.id not in ADMIN_IDS:
@@ -5204,14 +5205,11 @@ async def gate_show(bot, tgu, chat_id: int) -> bool:
     if not items:
         limit = await gate_limit(tgu.id)
         integ = await gate_collect(tgu, tgu.language_code, limit, extra=tgu.id in SPONSOR_PICK_IDS)
-        own = [("own", t) for t in await _old_gate_own_items(tgu.id)]   # твои каналы из админки
+        need = max(0, min(MY_SPONSORS, limit - len(integ)))   # сколько не выдали интеграции
+        own = [("own", t) for t in await _old_gate_own_items(tgu.id)][:need]
         used = {gate_link(s, r) for s, r in integ + own}
-        done = (await fetchone(
-            "SELECT COUNT(*) c FROM user_tasks ut JOIN tasks t ON t.id=ut.task_id "
-            "WHERE ut.user_id=? AND ut.status='done' AND t.gate IN (1,2)", (tgu.id,)))["c"]
-        # если своих каналов меньше трёх, добираем из RESERVE_SPONSORS
-        own += await gate_reserve_items(tgu.id, MY_SPONSORS - len(own) - done, used)
-        items = own + integ
+        own += await gate_reserve_items(tgu.id, need - len(own), used)
+        items = integ + own
         await run("DELETE FROM gate_items WHERE user_id=?", (tgu.id,))
         for src, r in items:
             await run("INSERT OR IGNORE INTO gate_items(user_id,src,row_id) VALUES(?,?,?)",
@@ -5279,12 +5277,19 @@ async def try_pay_referrer(bot, uid: int, exhausted: bool = False):
     if not referrer:
         return
     own, integ = await gate_counts(uid)
-    if own < MY_SPONSORS:
-        return
+    total = own + integ
     full = await ref_reward_for(referrer)
-    amount = full if integ >= INTEG_SPONSORS else min(REWARD_BASE, full)
-    score, details = await bot_check(u, own)
-    if score >= BOT_SCORE:
+    if total >= GATE_TOTAL and integ >= MIN_INTEG:
+        amount = full
+    elif total >= MY_SPONSORS:
+        amount = min(REWARD_BASE, full)
+    else:
+        return
+    score, details = None, "все спонсоры от интеграций, без проверки"
+    if own:   # проверка только если был хотя бы один мой спонсор
+        score, details = await bot_check(u, own)
+    suspect = score is not None and score >= BOT_SCORE
+    if suspect:
         amount = round(amount / 2, 2)
     cur = await db.execute(
         "UPDATE users SET ref_paid=1, ref_paid_amount=?, ref_penalized=0, score=?, score_info=? "
@@ -5292,7 +5297,7 @@ async def try_pay_referrer(bot, uid: int, exhausted: bool = False):
     if cur.rowcount == 0:
         return
     await credit(referrer["id"], amount)
-    if score >= BOT_SCORE:
+    if suspect:
         text = (f"{WARN_E} <b>Реферал попал под подозрение</b>\n\n"
                 f"Аккаунт {uref(u)} похож на бота, поэтому награда за него снижена.\n\n"
                 f"Начислено: <b>{fmt(amount)}</b> {STAR}\n\n"
