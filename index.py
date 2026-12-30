@@ -1,4 +1,4 @@
-\# -*- coding: utf-8 -*-
+# -*- coding: utf-8 -*-
 """
 Реферальный бот со звёздами — версия для Vercel (webhook + хранение базы в Redis/Upstash).
 Работает через api/index.py (FastAPI). Локально не запускается (нет polling).
@@ -3706,8 +3706,14 @@ async def help_open(m: Message,state:FSMContext):
     await state.clear()
     if m.chat.type!="private":
         return await m.answer("Открой /support в личном чате с ботом.")
-    text,markup=await help_list(m.from_user.id)
-    await m.answer(text,reply_markup=markup)
+    logging.warning("flowly-25-support-1 support handler")
+    try:
+        text,markup=await help_list(m.from_user.id)
+        await m.answer(text,reply_markup=markup)
+        logging.warning("flowly-25-support-1 support sent")
+    except Exception as exc:
+        logging.error("flowly-25-support-1 support failed %s",type(exc).__name__)
+        await m.answer("Не удалось открыть список обращений. Связаться с поддержкой можно здесь " + HELP_LINK)
 
 
 @user.callback_query(F.data.startswith("help:"))
@@ -4071,6 +4077,7 @@ async def economy_panel(c: CallbackQuery, state: FSMContext):
 async def admin_open(m: Message, state: FSMContext):
     await state.clear()
     text, markup = admin_menu()
+    text += "\nВерсия " + BUILD_TAG
     await m.answer(text, reply_markup=markup)
 
 
@@ -6007,9 +6014,13 @@ def same(a: str, b: str) -> bool:
     return bool(a) and bool(b) and hmac.compare_digest(a.encode(), b.encode())
 
 
+BUILD_TAG="flowly-25-support-1"
+
+
+@app.get("/api/version")
 @app.get("/")
 async def root():
-    return {"ok": True}
+    return {"ok":True,"version":BUILD_TAG}
 
 
 @app.post("/api/webhook")
@@ -6017,16 +6028,23 @@ async def webhook(request: Request):
     """Сюда Telegram шлёт апдейты."""
     if not WEBHOOK_SECRET or not same(request.headers.get("x-telegram-bot-api-secret-token", ""),
                                         WEBHOOK_SECRET):
+        reason="missing_env" if not WEBHOOK_SECRET else ("missing_header" if not request.headers.get("x-telegram-bot-api-secret-token") else "mismatch")
+        logging.warning("flowly-25-support-1 webhook rejected reason=%s",reason)
         raise HTTPException(403, "bad secret")
     data = await request.json()
+    support_request=((data.get("message") or {}).get("text") or "").split("@")[0].strip()=="/support"
+    if support_request:
+        logging.warning("flowly-25-support-1 support received")
     bot = make_bot()
     try:
         if await is_spam(bot, data):
+            if support_request: logging.warning("flowly-25-support-1 support rate limited")
             return {"ok": True}
         update = Update.model_validate(data, context={"bot": bot})
         async with db.session():
             await ensure_ready(bot)
             await dp.feed_update(bot, update)
+            if support_request: logging.warning("flowly-25-support-1 support dispatch finished")
             await check_unsubs_if_due(bot)
     except DBBusy:
         raise HTTPException(503, "db busy")  # Telegram повторит этот апдейт позже
@@ -6129,6 +6147,8 @@ async def provider_hook(provider: str, request: Request, key: str = ""):
 @app.api_route("/{full_path:path}", methods=["GET", "POST"], include_in_schema=False)
 async def fallback(request: Request, full_path: str):
     """Страховка: если Vercel отдал приложению не тот путь (rewrite), определяем запрос по содержимому."""
+    if request.method=="GET" and not request.headers.get("authorization") and not request.query_params.get("key") and (full_path.strip("/") in ("api/version","api/index","version") or request.query_params.get("route","").strip("/")=="version"):
+        return await root()
     if request.method == "POST":
         try:
             data = await request.json()
