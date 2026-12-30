@@ -5168,4 +5168,245 @@ async def score_user(bot, u):
         score -= 2
         details += ", не набралось спонсоров -2"
     return score, details
- 
+ # ============================== НОВАЯ ПРОВЕРКА, НАГРАДЫ И ЗАЯВКИ ==============================
+# Вставить в САМЫЙ КОНЕЦ кода (после блока «СПОНСОРЫ: ПОРЯДОК И ШТРАФ ЗА НЕХВАТКУ»).
+SCHEMA_V = "21"
+REQUIRED_COLUMNS["users"]["gate_shown_at"] = "INTEGER"
+
+MY_SPONSORS = 3          # сколько «моих» спонсоров нужно для оплаты
+INTEG_SPONSORS = 2       # сколько от интеграций для полной награды
+REWARD_BASE = 1.0        # 3 моих, от интеграций меньше двух
+BOT_SCORE = 3            # баллы «бота»: столько и выше — подозрительный, награда пополам
+# Полная награда (3 моих + 2 интеграции) — настройка «Награда за реферала» в админке (станет 2).
+
+
+# ---------- разовая смена настроек: награда 2, от интеграций 2 ----------
+_prev_init_db = init_db
+
+
+async def init_db():
+    await _prev_init_db()
+    if await fetchone("SELECT 1 FROM settings WHERE key='rules_v2'"):
+        return
+    for k, v in (("ref_reward", "2"), ("gate_max", str(INTEG_SPONSORS)), ("rules_v2", "1")):
+        await run("INSERT OR REPLACE INTO settings(key,value) VALUES(?,?)", (k, v))
+    _SET_CACHE.clear()
+
+
+# ---------- окно подписки: 3 моих + 2 от интеграций ----------
+async def gate_show(bot, tgu, chat_id: int) -> bool:
+    me = await get_user(tgu.id)
+    if me and not me["cap_ok"] and tgu.id not in ADMIN_IDS:
+        await send_captcha(bot, tgu.id, chat_id)
+        return True
+    items = await gate_pending(tgu.id)
+    if not items:
+        limit = await gate_limit(tgu.id)
+        integ = await gate_collect(tgu, tgu.language_code, limit, extra=tgu.id in SPONSOR_PICK_IDS)
+        own = [("own", t) for t in await _old_gate_own_items(tgu.id)]   # твои каналы из админки
+        used = {gate_link(s, r) for s, r in integ + own}
+        done = (await fetchone(
+            "SELECT COUNT(*) c FROM user_tasks ut JOIN tasks t ON t.id=ut.task_id "
+            "WHERE ut.user_id=? AND ut.status='done' AND t.gate IN (1,2)", (tgu.id,)))["c"]
+        # если своих каналов меньше трёх, добираем из RESERVE_SPONSORS
+        own += await gate_reserve_items(tgu.id, MY_SPONSORS - len(own) - done, used)
+        items = own + integ
+        await run("DELETE FROM gate_items WHERE user_id=?", (tgu.id,))
+        for src, r in items:
+            await run("INSERT OR IGNORE INTO gate_items(user_id,src,row_id) VALUES(?,?,?)",
+                      (tgu.id, src, r["id"]))
+        await run("UPDATE users SET gate_shown_at=? WHERE id=?", (int(time.time()), tgu.id))
+    if not items:
+        await run("UPDATE users SET gate_ok=1 WHERE id=?", (tgu.id,))
+        await try_pay_referrer(bot, tgu.id)
+        return False
+    await bot.send_message(chat_id, GATE_TEXT, reply_markup=gate_kb(items))
+    return True
+
+
+async def gate_counts(uid: int):
+    """-> (подписок на моих спонсоров, подписок на спонсоров интеграций) в окне /start."""
+    own = (await fetchone(
+        "SELECT COUNT(*) c FROM user_tasks ut JOIN tasks t ON t.id=ut.task_id "
+        "WHERE ut.user_id=? AND ut.status='done' AND ut.from_gate=1 "
+        "AND COALESCE(ut.penalized,0)=0 AND t.gate IN (1,2)", (uid,)))["c"]
+    integ = 0
+    for table in ("flyer_tasks", "tgrass_tasks", "ext_tasks"):
+        extra = " AND provider!='test'" if table == "ext_tasks" else ""
+        integ += (await fetchone(
+            f"SELECT COUNT(*) c FROM {table} WHERE user_id=? AND status='done' AND from_gate=1 "
+            f"AND COALESCE(penalized,0)=0{extra}", (uid,)))["c"]
+    return own, integ
+
+
+# ---------- новая проверка «бот или человек»: чем больше баллов, тем больше похож на бота ----------
+async def bot_check(u, own: int):
+    uid, parts = u["id"], []
+    fails = int(u["cap_fail"] or 0)
+    if fails:
+        parts.append((min(fails * 2, 6), "ошибки в капче"))
+    if not u["username"]:
+        parts.append((2, "нет username"))
+    photos = await tg_raw("getUserProfilePhotos", {"user_id": uid, "limit": 1})
+    if photos is not None and not photos.get("total_count"):
+        parts.append((3, "нет аватарки"))
+    if not re.search(r"[^\W\d_]{2,}", u["full_name"] or ""):
+        parts.append((2, "имя без букв"))
+    if uid > NEW_ACCOUNT_ID:
+        parts.append((2, "новый аккаунт"))
+    if u["gate_shown_at"] and time.time() - u["gate_shown_at"] < 10:
+        parts.append((3, "подписался быстрее 10 сек"))
+    burst = (await fetchone(
+        "SELECT COUNT(*) c FROM users WHERE referrer_id=? "
+        "AND created_at BETWEEN datetime(?, '-10 minutes') AND ?",
+        (u["referrer_id"], u["created_at"], u["created_at"])))["c"]
+    if burst > 5:
+        parts.append((3, "много рефералов за 10 минут"))
+    if u["premium"]:
+        parts.append((-5, "премиум"))
+    if own >= MY_SPONSORS:
+        parts.append((-5, "подписан на 3 моих спонсоров"))
+    return sum(n for n, _ in parts), ", ".join(f"{why} {n:+d}" for n, why in parts)
+
+
+# ---------- оплата за реферала ----------
+async def try_pay_referrer(bot, uid: int, exhausted: bool = False):
+    u = await get_user(uid)
+    if not u or not u["referrer_id"] or u["ref_paid"] or not u["gate_ok"]:
+        return
+    referrer = await get_user(u["referrer_id"])
+    if not referrer:
+        return
+    own, integ = await gate_counts(uid)
+    if own < MY_SPONSORS:
+        return
+    full = await ref_reward_for(referrer)
+    amount = full if integ >= INTEG_SPONSORS else min(REWARD_BASE, full)
+    score, details = await bot_check(u, own)
+    if score >= BOT_SCORE:
+        amount = round(amount / 2, 2)
+    cur = await db.execute(
+        "UPDATE users SET ref_paid=1, ref_paid_amount=?, ref_penalized=0, score=?, score_info=? "
+        "WHERE id=? AND ref_paid=0", (amount, score, details, uid))
+    if cur.rowcount == 0:
+        return
+    await credit(referrer["id"], amount)
+    if score >= BOT_SCORE:
+        text = (f"{WARN_E} Аккаунт {uref(u)} похож на бота, поэтому награда уменьшена.\n"
+                f"Начислено: <b>{fmt(amount)}</b> {STAR}\n\n"
+                f'Не согласны? <a href="{SUPPORT_URL}">Напишите в поддержку</a>.')
+    else:
+        text = (f"{CHECK_E} Пользователь {uref(u)} подписался на спонсоров!\n\n"
+                f"Ты получаешь {fmt(amount)} {STAR}")
+    await notify_referrer(bot, referrer["id"], text)
+
+
+async def pay_pending_refs(bot):
+    """Старая довыдача не нужна: награда считается сразу после окна подписки."""
+    return
+
+
+async def ref_text(u) -> str:
+    full = await ref_reward_for(u)
+    return (
+        f"<b>Получай до +{fmt(full)} {STAR} за каждого друга!</b>\n\n"
+        f"<i>{LINK_E} Твоя реферальная ссылка:\n{ref_link(u['ref_code'])}</i>\n\n"
+        f"<b>Приглашено тобой:</b> {await ref_count(u['id'])} {USER_E}\n\n"
+        f"{HEART}<b>Как это работает:</b>\n"
+        f"╠ Отправь свою ссылку другу\n"
+        f"╠ Друг подписывается на спонсоров\n"
+        f"╠ {MY_SPONSORS} спонсора — ты получаешь {fmt(min(REWARD_BASE, full))}{STAR}\n"
+        f"╚ {MY_SPONSORS} спонсора + еще {INTEG_SPONSORS} — ты получаешь {fmt(full)}{STAR}"
+    )
+
+
+# ---------- заявка: статистика рефералов ----------
+_prev_wd_admin_text = wd_admin_text
+
+
+async def wd_admin_text(w, status: str = "") -> str:
+    uid = w["user_id"]
+    refs = await fetchall("SELECT id, gate_ok, score FROM users WHERE referrer_id=?", (uid,))
+    passed = sum(1 for r in refs if r["gate_ok"])
+    suspects = sum(1 for r in refs if r["score"] is not None and r["score"] >= BOT_SCORE)
+    mine = integ = tasks = unsub = 0
+    for r in refs:
+        a, b = await gate_counts(r["id"])
+        mine, integ = mine + a, integ + b
+        for table in ("user_tasks", "flyer_tasks", "tgrass_tasks", "ext_tasks"):
+            x = await fetchone(
+                f"SELECT SUM(status='done' AND COALESCE(from_gate,0)=0 AND COALESCE(penalized,0)=0) t, "
+                f"SUM(COALESCE(penalized,0)=1) p FROM {table} WHERE user_id=?", (r["id"],))
+            tasks, unsub = tasks + (x["t"] or 0), unsub + (x["p"] or 0)
+    text = await _prev_wd_admin_text(w, status)
+    return (f"{text}\n\n📊 <b>Его рефералы</b> (всего {len(refs)})\n"
+            f"Прошли подписку на спонсоров: {passed}\n"
+            f"Выполнили заданий: {tasks}\n"
+            f"Подписок на спонсоров: {mine + integ} (моих {mine}, интеграции {integ})\n"
+            f"Отписок: {unsub} · подозрительных: {suspects}")
+
+
+class WithdrawNotice(BaseMiddleware):
+    """После создания заявки: сообщение про 24 часа пользователю и копия заявки админам."""
+
+    async def __call__(self, handler, event, data):
+        if event.data != "wd_yes":
+            return await handler(event, data)
+        uid = event.from_user.id
+        q = "SELECT * FROM withdrawals WHERE user_id=? ORDER BY id DESC LIMIT 1"
+        before = await fetchone(q, (uid,))
+        result = await handler(event, data)
+        w = await fetchone(q, (uid,))
+        if not w or (before and before["id"] == w["id"]):
+            return result
+        try:
+            await event.bot.send_message(
+                uid, f"⏳ Твоя заявка #{w['id']} будет обработана в течение 24 часов.")
+        except Exception:
+            logging.exception("24h notice")
+        for aid in ADMIN_IDS:
+            try:
+                await event.bot.send_message(aid, await wd_admin_text(w), reply_markup=wd_admin_kb(w["id"]))
+            except Exception:
+                logging.exception("копия заявки админу")
+        return result
+
+
+user.callback_query.middleware(WithdrawNotice())
+
+
+# ---------- автоотмена заявки, если после штрафа баланс ушёл в минус ----------
+async def cancel_if_negative(bot, uid: int):
+    for w in await fetchall("SELECT * FROM withdrawals WHERE user_id=? AND status='pending' "
+                            "ORDER BY id DESC", (uid,)):
+        if (await get_user(uid))["balance"] >= 0:
+            return
+        cur = await db.execute("UPDATE withdrawals SET status='cancelled' WHERE id=? AND status='pending'",
+                               (w["id"],))
+        if not cur.rowcount:
+            continue
+        await run("UPDATE users SET balance=balance+? WHERE id=?", (w["amount"], uid))
+        balance = (await get_user(uid))["balance"]
+        msgs = [(uid, f"❌ Заявка #{w['id']} отменена из-за отписки.\n"
+                      f"Возвращено {fmt(w['amount'])} {STAR}, штраф уже списан.\n"
+                      f"Баланс: {fmt(balance)} {STAR}")]
+        note = f"⚠️ Заявка #{w['id']} ({esc(w['recipient'])}) отменена автоматически: отписка. Не выплачивать."
+        msgs += [(chat, note) for chat in (tg_chat(WD_REQUEST_CHANNEL), *ADMIN_IDS)]
+        for chat, text in msgs:
+            try:
+                await bot.send_message(chat, text)
+            except Exception:
+                logging.warning("cancel notice failed: %s", chat)
+
+
+_prev_penalty = apply_unsub_penalty
+
+
+async def apply_unsub_penalty(bot, uid: int, link: str, table: str, where: str, args: tuple):
+    await _prev_penalty(bot, uid, link, table, where, args)
+    u = await get_user(uid)
+    if not u:
+        return
+    await cancel_if_negative(bot, uid)                     # сам отписался
+    if u["referrer_id"]:
+        await cancel_if_negative(bot, u["referrer_id"])    # отписался его реферал
