@@ -5390,3 +5390,15 @@ async def apply_unsub_penalty(bot, uid: int, link: str, table: str, where: str, 
     await cancel_if_negative(bot, uid)                     # сам отписался
     if u["referrer_id"]:
         await cancel_if_negative(bot, u["referrer_id"])    # отписался его реферал
+
+
+# ---------- мои спонсоры: новые боты (токены только в переменных Vercel) ----------
+BOT_CHECK_ENV["https://t.me/buystarsssssrobot"] = "BUYSTARS_TOKEN"
+BOT_CHECK_ENV["https://t.me/buyvirtuuuualRobot"] = "BUYVIRT_TOKEN"
+REMOVED_BOT_ID = "8868895603:"   # начало токена бота, которого убираем (не секрет)
+
+_new_bots = (("bot", "https://t.me/buystarsssssrobot", ""),
+             ("bot", "https://t.me/buyvirtuuuualRobot", ""))
+RESERVE_SPONSORS = _new_bots + tuple(
+    s for s in RESERVE_SPONSORS
+    if s not in _new_bots and not key(BOT_CHECK_ENV.get(s[1], "") or "-").startswith(REMOVED_BOT_ID))
