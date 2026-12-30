@@ -780,21 +780,11 @@ async def held_mgram(uid):
 
 
 async def progress_line(uid, target, total):
-    hold = await held_mgram(uid)
-    left = max(0, target-total)
-    msg = f"Расчёт для бонуса: {total//100/100:.2f} из {(target+99)//100/100:.2f} ₽ с учётом комиссий."
-    gate_hold = await pending_gate_mg(uid)
-    if gate_hold:
-        return msg+f" MGram ещё проверяет подписки ({gate_hold}). Бонус пересчитаем автоматически."
+    if await pending_gate_mg(uid) or (await held_mgram(uid))["n"]:
+        return "⏳ Задания ещё проверяются. Дождись результата."
     if (await activity(uid))["ext"]>=5:
-        return msg+" Пять действий от интеграций выполнены. Дополнительных заданий нет. Если оплата не подтверждена, обратись в /support."
-    if hold["n"]:
-        msg += f" MGram проверяет заданий: {hold['n']}. Можно дождаться результата."
-    if left:
-        msg += f" Осталось {(left+99)//100/100:.2f} ₽ плюс стоимость награды за само задание. Подойдут задания «Для бонуса»."
-    else:
-        msg += " Проверь статус через /support."
-    return msg
+        return "⏳ Бонус пока не подтверждён. Помощь — /support."
+    return "Для бонуса за приглашение нужно выполнить дополнительные задания."
 
 
 async def pending_gate_mg(uid):
@@ -816,20 +806,19 @@ async def needs_more(uid):
 
 
 async def ref_text(u) -> str:
-    cap = fmt(min(3,await ref_reward_for(u)))
-    need = await bonus_target(u)
-    tiers = " / ".join(x for x,v in [("1",1),("1,5",1.5),("3",3)] if v<=float(cap))
-    summary = await team_report(u["id"])
-    return (f"<b>Приглашай друзей и получай до {cap} ⭐ за каждого</b>\n\n"
-            f"{LINK_E} Твоя ссылка\n{ref_link(u['ref_code'])}\n\n"
-            f"{summary}\n\n"
-            "Друг выполняет минимум 5 действий. Папка считается одним действием. "
-            "Сначала MGram, затем TGrass, при нехватке — наши спонсоры. "
-            "За 5 действий от интеграций дополнительных заданий нет. Ждём подтверждения оплаты.\n"
-            f"Если есть наши спонсоры и расчётная сумма ниже {(need+99)//100/100:.2f} ₽, "
-            "друг может добрать её заданиями. Проверенный доступ к нашему боту учитываем по 0,29 ₽.\n"
-            f"Разовый бонус: {tiers} ⭐. Размер зависит от ставок, комиссий, наград за задания и лимита. "
-            "За отписку друга бонус может быть списан. Спорные начисления — /support.")
+    rr = fmt(await ref_reward_for(u))
+    cnt = await ref_count(u["id"])
+    return (
+        f"<b>Получай до {rr} {STAR} за каждого приглашенного друга!</b>\n\n"
+        f"<i>{LINK_E} Твоя реферальная ссылка:\n{ref_link(u['ref_code'])}</i>\n\n"
+        f"<b>{PARTY} Приглашай по этой ссылке своих друзей, отправляй её во все чаты "
+        f"и зарабатывай Звёзды!</b>\n\n"
+        f"<b>Приглашено тобой:</b> {cnt} {USER_E}\n\n"
+        f"{HEART}<b>Как это работает:</b>\n"
+        f"╠ Отправь свою ссылку другу\n"
+        f"╠ Друг заходит и подписывается на спонсоров\n"
+        f"╚ Ты получаешь до {rr}{STAR} после проверки"
+    )
 
 def ref_kb(u) -> InlineKeyboardMarkup:
     link = ref_link(u["ref_code"])
@@ -873,9 +862,9 @@ async def profile_text(uid: int) -> str:
         f"<blockquote>Доступно: {fmt(u['balance'])} {STAR}\n"
         f"Заработано всего: {fmt(u['earned'])}\n"
         f"Выведено всего: {fmt(u['withdrawn'])} {STAR}</blockquote>\n\n"
-        f"<b>Мои задания</b> · всего {done} · сегодня {td}\n"
-        f"{await penalty_summary(uid)}\n\n"
-        f"{await team_report(uid)}"
+        f"<b>Ваш профиль</b>\n\n"
+        f"├ Выполнено заданий: {done}\n\n"
+        f"└ За сегодня: {td}"
     )
 
 
@@ -893,8 +882,7 @@ def wd_menu_kb() -> InlineKeyboardMarkup:
 
 async def wd_menu_text(uid: int) -> str:
     u = await get_user(uid)
-    return (f"Доступно: {fmt(u['balance'])} {STAR}\n{await penalty_summary(uid)}\n\n"
-            "При штрафе за отписку все ожидающие заявки отменяются. Резерв возвращается за вычетом штрафа.\n\n"
+    return (f"Заработано: {fmt(u['balance'])} {STAR}\n\n"
             f"Выбери сумму и подарок для вывода\n\n"
             f"Канал с выводами: {WITHDRAW_CHANNEL}")
 
@@ -979,20 +967,8 @@ async def send_task(target: Message, uid: int, edit: bool = False, lang: str = N
         text, markup = task_text(t), task_kb(t)
     else:
         text, markup = "🎉 Пока доступных заданий нет. Загляни позже — скоро появятся новые!", None
-    if kind == "tgrass" or (kind == "ext" and row["provider"] in PARTNERS):
-        text += "\n🎯 Для бонуса · " + ("TGrass" if kind == "tgrass" else PARTNERS[row["provider"]][0])
-        if kind=="ext" and row["provider"]=="mgram":
-            text += "\nНачисление после оплаты MGram. Проверка может занять до 72 ч."
-    elif not (await pricing())[0]:
+    if not (await pricing())[0]:
         text = "⏳ Новые задания временно недоступны. Прогресс сохраняется."
-    who = await get_user(uid)
-    if who and who["ref_wait"] and not who["ref_paid"] and not who["ref_penalized"]:
-        parent=await get_user(who["referrer_id"])
-        data=await revenue(uid)
-        need=await bonus_target(parent,data["paid"])
-        if (await activity(uid))["ext"]>=5:
-            need=MARGIN_UNITS+(100+data["paid"])*(await pricing())[0]
-        text += "\n\n" + await progress_line(uid,need,data["net"])
     if edit:
         try:
             await target.edit_text(text, reply_markup=markup)
@@ -1260,8 +1236,7 @@ async def try_pay_referrer(bot, uid, exhausted=False):
         if first or (not waiting and (u["score_info"] or "").startswith("MGram: ")):
             progress = await progress_line(uid, need, data["net"])
             await notify_referrer(bot, uid, progress)
-            await notify_referrer(bot,parent["id"],f"⏳ {uref(u)} прошёл окно подписки. Бонус пока не начислен.\n"
-                                  f"{details}.\n{progress}\nОбращения по начислениям — /support.")
+            await notify_referrer(bot,parent["id"],f"⏳ {uref(u)} прошёл подписку. Бонус пока не начислен.\n{progress}")
         return
     amount = award / 100
     cur, _ = await db.batch([
@@ -1274,9 +1249,7 @@ async def try_pay_referrer(bot, uid, exhausted=False):
         if award==300:
             await notify_referrer(bot,parent["id"],f"✅ Пользователь {uref(u)} подписался на спонсоров!\n\nТы получаешь 3 ⭐")
         else:
-            text=(f"ℹ️ <b>Бонус за приглашение</b>\n\n{uref(u)} выполнил условия. {details}.\n"
-                  f"Сумма зависит от оплаты спонсоров, наград за задания и лимита {fmt(cap)} ⭐.\n\n"
-                  f"Начислено: <b>{fmt(amount)}</b> ⭐\n\nНе согласны? Обратитесь в /support.")
+            text=f"✅ Пользователь {uref(u)} подписался на спонсоров!\n\nТы получаешь {fmt(amount)} ⭐"
             try:
                 await bot.send_message(parent["id"],text,reply_markup=help_button(uid))
             except Exception:
@@ -2211,7 +2184,7 @@ async def mg_settle(bot, uid, rows):
         if t.get("status") in ("expired","unavailable") or (t.get("status")=="completed" and t.get("payout")=="none"):
             await run("UPDATE ext_tasks SET mg_payout='none' WHERE id=? AND mg_payout='verifying'",(rid,))
             if not row["from_gate"]:
-                await notify_referrer(bot,uid,"MGram не начислил оплату за задание. Оно не вошло в бонус.")
+                await notify_referrer(bot,uid,"Задание не засчитано.")
             continue
         earned = mg_money(t,"earned")
         if t.get("status")!="completed" or t.get("payout")!="paid" or not earned:
@@ -2225,7 +2198,7 @@ async def mg_settle(bot, uid, rows):
              "WHERE id=? AND changes()=1",(award,award,uid)),
             ("UPDATE ext_tasks SET mg_due=? WHERE id=? AND mg_payout='paid'",(retry,rid))])
         if cur.rowcount and award:
-            await notify_referrer(bot,uid,f"✅ MGram подтвердил задание. Начислено {fmt(award)} ⭐.")
+            await notify_referrer(bot,uid,f"✅ Задание подтверждено. Начислено {fmt(award)} ⭐.")
     await try_pay_referrer(bot,uid)
 
 
@@ -2363,10 +2336,8 @@ def ext_task_kb(et) -> InlineKeyboardMarkup:
 
 # ============================== ОБЯЗАТЕЛЬНАЯ ПОДПИСКА (окно при /start) ==============================
 GATE_MAX = 5                 # запасное значение; реальное — настройка gate_max (админ-панель)
-GATE_TEXT = ("Выполни минимум 5 действий у спонсоров. Папка считается одним действием.\n"
-             "Если есть наши спонсоры и оплаты недостаточно, для бонуса пригласившему пригодятся дополнительные задания. "
-             "За раннюю отписку возможен штраф и отмена вывода.\n\n"
-             "🔻 После выполнения нажми «Проверить подписку».")
+GATE_TEXT = ('🤖 Для использования бота подпишись на каналы ниже\n\n'
+             '🔻 После подписки нажимай на кнопку "Проверить подписку"')
 GATE_TABLES = {"flyer": "flyer_tasks", "tgrass": "tgrass_tasks", "ext": "ext_tasks"}  # "own" — особый случай
 
 
@@ -2646,9 +2617,7 @@ async def gate_pending(uid: int):
 def gate_kb(items) -> InlineKeyboardMarkup:
     rows, row = [], []
     for src, r in items:
-        kind = r["task"] if src=="flyer" else r["kind"]
-        label = {"bot":"🤖 Запустить", "folder":"📁 Добавить папку", "resource":"🔗 Открыть"}.get(kind,"✉️ Подписаться")
-        row.append(btn(label, url=gate_link(src, r)))
+        row.append(btn("✉️ Подписаться", url=gate_link(src, r)))
         if len(row) == 2:  # по две кнопки в ряд
             rows.append(row)
             row = []
@@ -2697,10 +2666,7 @@ async def gate_show(bot: Bot, tgu, chat_id: int) -> bool:
     if any(src=="own" for src,_ in items) and me and not me["cap_ok"] and tgu.id not in ADMIN_IDS:
         await send_captcha(bot, tgu.id, chat_id)
         return True
-    current=await activity(tgu.id)
-    text=GATE_TEXT+f"\nУже зачтено {current['own']+current['ext']} из {await gate_limit(tgu.id)}."
-    text+=f" Сохраняй подписку {int(await get_setting('unsub_days'))} дн. Штраф за отписку от спонсора — {fmt(await get_setting('unsub_penalty'))} ⭐."
-    await bot.send_message(chat_id, text, reply_markup=gate_kb(items))
+    await bot.send_message(chat_id, GATE_TEXT, reply_markup=gate_kb(items))
     return True
 
 
@@ -3139,8 +3105,8 @@ async def ext_confirm(c: CallbackQuery):
             await c.answer()
             if row["provider"]=="mgram" and not reward:
                 rec=await fetchone("SELECT mg_payout FROM ext_tasks WHERE id=?",(row["id"],))
-                msg=("⏳ MGram проверяет задание. При оплате звёзды начислятся автоматически."
-                     if rec["mg_payout"]=="verifying" else "MGram не начислил оплату за задание.")
+                msg=("⏳ Задание на проверке. После подтверждения звёзды начислятся автоматически."
+                     if rec["mg_payout"]=="verifying" else "Задание не засчитано.")
                 await c.message.edit_text(msg,reply_markup=None)
                 if rec["mg_payout"]=="verifying" and not await needs_more(c.from_user.id):
                     return
@@ -3365,8 +3331,7 @@ async def wd_username(m: Message, state: FSMContext):
     await m.answer(
         f"Получатель: {uname}\n"
         f"Количество: {gift_label(data['gift'])}\n\n"
-        "При штрафе за отписку все ожидающие заявки отменятся. На баланс вернётся резерв за вычетом штрафа.\n"
-        "Подтвердить заявку?",
+        f"Если данные верны нажми да 👇",
         reply_markup=kb([btn("✅ Да, верны", cb="wd_yes", style="success"),
                          btn("◀️ Назад", cb="wd_name", style="primary")]))
 
@@ -3706,13 +3671,13 @@ async def help_open(m: Message,state:FSMContext):
     await state.clear()
     if m.chat.type!="private":
         return await m.answer("Открой /support в личном чате с ботом.")
-    logging.warning("flowly-25-support-1 support handler")
+    logging.warning("flowly-25-classic support handler")
     try:
         text,markup=await help_list(m.from_user.id)
         await m.answer(text,reply_markup=markup)
-        logging.warning("flowly-25-support-1 support sent")
+        logging.warning("flowly-25-classic support sent")
     except Exception as exc:
-        logging.error("flowly-25-support-1 support failed %s",type(exc).__name__)
+        logging.error("flowly-25-classic support failed %s",type(exc).__name__)
         await m.answer("Не удалось открыть список обращений. Связаться с поддержкой можно здесь " + HELP_LINK)
 
 
@@ -4077,7 +4042,6 @@ async def economy_panel(c: CallbackQuery, state: FSMContext):
 async def admin_open(m: Message, state: FSMContext):
     await state.clear()
     text, markup = admin_menu()
-    text += "\nВерсия " + BUILD_TAG
     await m.answer(text, reply_markup=markup)
 
 
@@ -6014,7 +5978,7 @@ def same(a: str, b: str) -> bool:
     return bool(a) and bool(b) and hmac.compare_digest(a.encode(), b.encode())
 
 
-BUILD_TAG="flowly-25-support-1"
+BUILD_TAG="flowly-25-classic"
 
 
 @app.get("/api/version")
@@ -6029,22 +5993,22 @@ async def webhook(request: Request):
     if not WEBHOOK_SECRET or not same(request.headers.get("x-telegram-bot-api-secret-token", ""),
                                         WEBHOOK_SECRET):
         reason="missing_env" if not WEBHOOK_SECRET else ("missing_header" if not request.headers.get("x-telegram-bot-api-secret-token") else "mismatch")
-        logging.warning("flowly-25-support-1 webhook rejected reason=%s",reason)
+        logging.warning("flowly-25-classic webhook rejected reason=%s",reason)
         raise HTTPException(403, "bad secret")
     data = await request.json()
     support_request=((data.get("message") or {}).get("text") or "").split("@")[0].strip()=="/support"
     if support_request:
-        logging.warning("flowly-25-support-1 support received")
+        logging.warning("flowly-25-classic support received")
     bot = make_bot()
     try:
         if await is_spam(bot, data):
-            if support_request: logging.warning("flowly-25-support-1 support rate limited")
+            if support_request: logging.warning("flowly-25-classic support rate limited")
             return {"ok": True}
         update = Update.model_validate(data, context={"bot": bot})
         async with db.session():
             await ensure_ready(bot)
             await dp.feed_update(bot, update)
-            if support_request: logging.warning("flowly-25-support-1 support dispatch finished")
+            if support_request: logging.warning("flowly-25-classic support dispatch finished")
             await check_unsubs_if_due(bot)
     except DBBusy:
         raise HTTPException(503, "db busy")  # Telegram повторит этот апдейт позже
