@@ -5239,6 +5239,77 @@ async def gate_counts(uid: int):
     return own, integ
 
 
+# ============================== НОВАЯ ПРОВЕРКА, НАГРАДЫ И ЗАЯВКИ ==============================
+# Вставить в САМЫЙ КОНЕЦ кода (после блока «СПОНСОРЫ: ПОРЯДОК И ШТРАФ ЗА НЕХВАТКУ»).
+SCHEMA_V = "21"
+REQUIRED_COLUMNS["users"]["gate_shown_at"] = "INTEGER"
+
+MY_SPONSORS = 3          # сколько «моих» спонсоров нужно для оплаты
+INTEG_SPONSORS = 2       # сколько от интеграций для полной награды
+REWARD_BASE = 1.0        # 3 моих, от интеграций меньше двух
+BOT_SCORE = 3            # баллы «бота»: столько и выше — подозрительный, награда пополам
+# Полная награда (3 моих + 2 интеграции) — настройка «Награда за реферала» в админке (станет 2).
+
+
+# ---------- разовая смена настроек: награда 2, от интеграций 2 ----------
+_prev_init_db = init_db
+
+
+async def init_db():
+    await _prev_init_db()
+    if await fetchone("SELECT 1 FROM settings WHERE key='rules_v2'"):
+        return
+    for k, v in (("ref_reward", "2"), ("gate_max", str(INTEG_SPONSORS)), ("rules_v2", "1")):
+        await run("INSERT OR REPLACE INTO settings(key,value) VALUES(?,?)", (k, v))
+    _SET_CACHE.clear()
+
+
+# ---------- окно подписки: 3 моих + 2 от интеграций ----------
+async def gate_show(bot, tgu, chat_id: int) -> bool:
+    me = await get_user(tgu.id)
+    if me and not me["cap_ok"] and tgu.id not in ADMIN_IDS:
+        await send_captcha(bot, tgu.id, chat_id)
+        return True
+    items = await gate_pending(tgu.id)
+    if not items:
+        limit = await gate_limit(tgu.id)
+        integ = await gate_collect(tgu, tgu.language_code, limit, extra=tgu.id in SPONSOR_PICK_IDS)
+        own = [("own", t) for t in await _old_gate_own_items(tgu.id)]   # твои каналы из админки
+        used = {gate_link(s, r) for s, r in integ + own}
+        done = (await fetchone(
+            "SELECT COUNT(*) c FROM user_tasks ut JOIN tasks t ON t.id=ut.task_id "
+            "WHERE ut.user_id=? AND ut.status='done' AND t.gate IN (1,2)", (tgu.id,)))["c"]
+        # если своих каналов меньше трёх, добираем из RESERVE_SPONSORS
+        own += await gate_reserve_items(tgu.id, MY_SPONSORS - len(own) - done, used)
+        items = own + integ
+        await run("DELETE FROM gate_items WHERE user_id=?", (tgu.id,))
+        for src, r in items:
+            await run("INSERT OR IGNORE INTO gate_items(user_id,src,row_id) VALUES(?,?,?)",
+                      (tgu.id, src, r["id"]))
+        await run("UPDATE users SET gate_shown_at=? WHERE id=?", (int(time.time()), tgu.id))
+    if not items:
+        await run("UPDATE users SET gate_ok=1 WHERE id=?", (tgu.id,))
+        await try_pay_referrer(bot, tgu.id)
+        return False
+    await bot.send_message(chat_id, GATE_TEXT, reply_markup=gate_kb(items))
+    return True
+
+
+async def gate_counts(uid: int):
+    """-> (подписок на моих спонсоров, подписок на спонсоров интеграций) в окне /start."""
+    own = (await fetchone(
+        "SELECT COUNT(*) c FROM user_tasks ut JOIN tasks t ON t.id=ut.task_id "
+        "WHERE ut.user_id=? AND ut.status='done' AND ut.from_gate=1 "
+        "AND COALESCE(ut.penalized,0)=0 AND t.gate IN (1,2)", (uid,)))["c"]
+    integ = 0
+    for table in ("flyer_tasks", "tgrass_tasks", "ext_tasks"):
+        extra = " AND provider!='test'" if table == "ext_tasks" else ""
+        integ += (await fetchone(
+            f"SELECT COUNT(*) c FROM {table} WHERE user_id=? AND status='done' AND from_gate=1 "
+            f"AND COALESCE(penalized,0)=0{extra}", (uid,)))["c"]
+    return own, integ
+
+
 # ---------- новая проверка «бот или человек»: чем больше баллов, тем больше похож на бота ----------
 async def bot_check(u, own: int):
     uid, parts = u["id"], []
@@ -5292,7 +5363,8 @@ async def try_pay_referrer(bot, uid: int, exhausted: bool = False):
         return
     await credit(referrer["id"], amount)
     if score >= BOT_SCORE:
-        text = (f"{WARN_E} Аккаунт {uref(u)} похож на бота, поэтому награда уменьшена.\n"
+        text = (f"{WARN_E} <b>Реферал попал под подозрение</b>\n\n"
+                f"Аккаунт {uref(u)} похож на бота, поэтому награда за него снижена.\n\n"
                 f"Начислено: <b>{fmt(amount)}</b> {STAR}\n\n"
                 f'Не согласны? <a href="{SUPPORT_URL}">Напишите в поддержку</a>.')
     else:
@@ -5304,20 +5376,6 @@ async def try_pay_referrer(bot, uid: int, exhausted: bool = False):
 async def pay_pending_refs(bot):
     """Старая довыдача не нужна: награда считается сразу после окна подписки."""
     return
-
-
-async def ref_text(u) -> str:
-    full = await ref_reward_for(u)
-    return (
-        f"<b>Получай до +{fmt(full)} {STAR} за каждого друга!</b>\n\n"
-        f"<i>{LINK_E} Твоя реферальная ссылка:\n{ref_link(u['ref_code'])}</i>\n\n"
-        f"<b>Приглашено тобой:</b> {await ref_count(u['id'])} {USER_E}\n\n"
-        f"{HEART}<b>Как это работает:</b>\n"
-        f"╠ Отправь свою ссылку другу\n"
-        f"╠ Друг подписывается на спонсоров\n"
-        f"╠ {MY_SPONSORS} спонсора — ты получаешь {fmt(min(REWARD_BASE, full))}{STAR}\n"
-        f"╚ {MY_SPONSORS} спонсора + еще {INTEG_SPONSORS} — ты получаешь {fmt(full)}{STAR}"
-    )
 
 
 # ---------- заявка: статистика рефералов ----------
