@@ -18,6 +18,7 @@ class BotTests(unittest.IsolatedAsyncioTestCase):
         self.addCleanup(setattr, index.db, "conn", None)
         self.addCleanup(index._SET_CACHE.clear)
         await index.init_db()
+        self.enterContext(patch.object(index, "BOT_TOKEN", ""))
         self.bot = AsyncMock()
         parent, _ = await index.get_or_create_user(User(id=1, first_name="A", is_bot=False))
         await index.get_or_create_user(User(id=2, first_name="B", is_bot=False), parent["ref_code"])
@@ -28,11 +29,12 @@ class BotTests(unittest.IsolatedAsyncioTestCase):
             await index.gate_mark("own", {"kind": "channel", "id": i+1}, "done", 2)
 
     async def test_full_gate_once(self):
+        await index.run("UPDATE users SET premium=1 WHERE id=2")
         await self.subscribe(5)
         self.assertTrue(await index.finish_gate(self.bot, 2))
         await index.try_pay_referrer(self.bot, 2)
         parent = await index.get_user(1)
-        self.assertEqual((parent["balance"], parent["earned"]), (1, 1))
+        self.assertEqual((parent["balance"], parent["earned"]), (3, 3))
         self.assertEqual((await index.get_user(2))["ref_paid"], 1)
         self.bot.send_message.assert_awaited_once()
         self.assertEqual(self.bot.send_message.await_args.args[0], 1)
@@ -51,26 +53,56 @@ class BotTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_old_waiting_referral(self):
         await self.subscribe(5)
-        await index.run("UPDATE users SET gate_ok=1, ref_wait=1, ref_due=0 WHERE id=2")
+        await index.run("UPDATE users SET premium=1, gate_ok=1, ref_wait=1, ref_due=0 WHERE id=2")
         await index.run("UPDATE settings SET value='29' WHERE key='schema_v'")
         await index.init_db()
         await index.pay_pending_refs(self.bot)
         await index.pay_pending_refs(self.bot)
-        self.assertEqual((await index.get_user(1))["balance"], 1)
+        self.assertEqual((await index.get_user(1))["balance"], 3)
+
+    async def test_upgrade_v31_preserves_balances_and_old_payout(self):
+        await index.run("UPDATE users SET balance=1.5,earned=1.5 WHERE id=1")
+        await index.run("UPDATE users SET gate_ok=1,ref_paid=1,ref_paid_amount=1.5,ref_new_cents=150 WHERE id=2")
+        await index.run("UPDATE settings SET value='31' WHERE key='schema_v'")
+        for column in ("profile_bonus", "policy_at", "policy_prompt"):
+            await index.run(f"ALTER TABLE users DROP COLUMN {column}")
+        await index.init_db()
+        await index.init_db()
+        await index.try_pay_referrer(self.bot, 2)
+        self.assertEqual((await index.get_user(1))["balance"], 1.5)
+        user = await index.get_user(2)
+        self.assertEqual(user["ref_new_cents"], 150)
+        self.assertIsNone(user["policy_at"])
+        self.assertIsNone(user["policy_prompt"])
+        self.assertIsNone(user["profile_bonus"])
+        self.bot.send_message.assert_not_awaited()
+
+    async def test_admin_reports(self):
+        for view in (index.book_view, index.simple_economy):
+            text, _ = await view("all")
+            self.assertNotIn("прогноз", text.lower())
+        text, _ = await index.user_card(2)
+        self.assertIn(index.BONUS_RULE, text)
+        text, _ = await index.settings_view()
+        self.assertIn(index.BONUS_RULE, text)
+        c = AsyncMock(data="a:uref:1:0")
+        with patch.object(index, "edit") as edit:
+            await index.a_user_refs(c)
+            self.assertIn("Доход от обязательных подписок", edit.await_args.args[1])
 
     async def test_penalty_blocks_payment(self):
         await self.subscribe(5)
-        await index.run("UPDATE users SET ref_penalized=1 WHERE id=2")
+        await index.run("UPDATE users SET premium=1, ref_penalized=1 WHERE id=2")
         await index.finish_gate(self.bot, 2)
         self.assertEqual((await index.get_user(1))["balance"], 0)
 
-    async def test_profitable_gate_respects_custom_cap(self):
+    async def test_fixed_bonus_ignores_legacy_cap(self):
         await index.run("UPDATE users SET ref_reward_custom=1.5 WHERE id=1")
         for i in range(5):
             await index.run("INSERT INTO tgrass_tasks(user_id,offer_id,status,from_gate,net_units) "
                             "VALUES(2,?,'done',1,10400)", (i,))
         await index.finish_gate(self.bot, 2, background=True)
-        self.assertEqual((await index.get_user(1))["balance"], 1.5)
+        self.assertEqual((await index.get_user(1))["balance"], 3)
 
     async def test_unknown_rewrite(self):
         async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
@@ -83,23 +115,24 @@ class BotTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(await index.finish_gate(self.bot, 2))
         await self.subscribe(7)
         self.assertTrue(await index.finish_gate(self.bot, 2))
-        self.assertEqual((await index.get_user(1))["balance"], 1)
+        self.assertEqual((await index.get_user(1))["balance"], 0)
 
     async def test_failed_notification_does_not_repeat_credit(self):
+        await index.run("UPDATE users SET premium=1 WHERE id=2")
         self.bot.send_message.side_effect = TimeoutError
         await self.subscribe(5)
         await index.finish_gate(self.bot, 2)
         await index.try_pay_referrer(self.bot, 2)
-        self.assertEqual((await index.get_user(1))["balance"], 1)
+        self.assertEqual((await index.get_user(1))["balance"], 3)
         notice = await index.fetchone("SELECT * FROM notices WHERE recipient=1")
         self.assertEqual(notice["attempts"], 1)
 
     async def test_one_integration_four_own(self):
         await self.subscribe(4)
-        await index.run("INSERT INTO ext_tasks(user_id,provider,ext_id,status,from_gate,net_units) "
-                        "VALUES(2,'mgram','1','done',1,800)")
+        await index.run("INSERT INTO ext_tasks(user_id,provider,ext_id,status,from_gate,net_units,mg_payout) "
+                        "VALUES(2,'mgram','1','done',1,800,'paid')")
         await index.finish_gate(self.bot, 2)
-        self.assertEqual((await index.get_user(1))["balance"], 1.5)
+        self.assertEqual((await index.get_user(1))["balance"], 0)
 
     async def test_maximum_reward(self):
         for i in range(5):
@@ -115,21 +148,20 @@ class BotTests(unittest.IsolatedAsyncioTestCase):
         message = AsyncMock()
         await index.enter_bot(message, tg)
         message.answer.assert_not_awaited()
-        await index.run("UPDATE users SET cap_ok=1,gate_ok=1 WHERE id=2")
+        await index.run("UPDATE users SET cap_ok=1,gate_ok=1,policy_at=CURRENT_TIMESTAMP WHERE id=2")
         with patch.object(index, "send_task") as task:
             await index.enter_bot(message, tg)
             task.assert_awaited_once()
         self.assertIsInstance(message.answer.await_args_list[0].kwargs["reply_markup"], index.ReplyKeyboardMarkup)
 
-    async def test_seven_sponsors_reduced_notice(self):
+    async def test_seven_sponsors_single_notice(self):
         await index.run("UPDATE users SET gate_target=7,username='Example' WHERE id=2")
-        await self.subscribe(7)
+        await self.subscribe(6)
+        await index.run("INSERT INTO tgrass_tasks(user_id,offer_id,status,from_gate,net_units) "
+                        "VALUES(2,1,'done',1,10000)")
         await index.finish_gate(self.bot, 2)
-        text = self.bot.send_message.await_args.args[1]
-        self.assertIn("Реферал попал под подозрение", text)
-        self.assertIn("@Example", text)
-        self.assertIn("<b>1</b> ⭐", text)
-        self.assertIn(index.HELP_LINK, text)
+        self.bot.send_message.assert_awaited_once_with(
+            1, "✅ Пользователь @Example подписался на спонсоров!\n\nНачислено: <b>+3 ⭐</b>")
 
     async def test_seven_mixed_subscriptions(self):
         await index.run("UPDATE users SET gate_target=7 WHERE id=2")
@@ -152,7 +184,7 @@ class BotTests(unittest.IsolatedAsyncioTestCase):
         await index.run("UPDATE users SET gate_target=7 WHERE id=2")
         await self.subscribe(6)
         await index.finish_gate(self.bot, 2, exhausted=True)
-        self.assertEqual((await index.get_user(1))["balance"], 1)
+        self.assertEqual((await index.get_user(1))["balance"], 0)
 
     async def test_empty_gate(self):
         await index.finish_gate(self.bot, 2, exhausted=True)
@@ -168,7 +200,7 @@ class BotTests(unittest.IsolatedAsyncioTestCase):
         await index.gate_mark("tgrass", gate, "done", 2)
         await index.finish_gate(self.bot, 2)
         self.assertIn("подписался на спонсоров!", self.bot.send_message.await_args.args[1])
-        self.assertIn("+1.5 ⭐", self.bot.send_message.await_args.args[1])
+        self.assertIn("+3 ⭐", self.bot.send_message.await_args.args[1])
         self.assertIsNone(await index.record_action("tgrass_tasks", duplicate, 2, False))
         async def check():
             return await index._auto_complete(self.bot, 2, "tgrass", "tgrass_tasks", job, "")
@@ -182,12 +214,12 @@ class BotTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_old_short_gate_rechecked_once(self):
         await self.subscribe(6)
-        await index.run("UPDATE users SET gate_target=7,gate_ok=1,gate_job_goal=2,ref_wait=1,ref_due=0 WHERE id=2")
+        await index.run("UPDATE users SET gate_target=7,gate_ok=1,premium=1,gate_job_goal=2,ref_wait=1,ref_due=0 WHERE id=2")
         await index.run("UPDATE settings SET value='30' WHERE key='schema_v'")
         for _ in range(2):
             await index.init_db()
             await index.pay_pending_refs(self.bot)
-        self.assertEqual((await index.get_user(1))["balance"], 1)
+        self.assertEqual((await index.get_user(1))["balance"], 3)
         self.bot.send_message.assert_awaited_once()
 
     async def test_three_integrations_three_own(self):
@@ -197,35 +229,79 @@ class BotTests(unittest.IsolatedAsyncioTestCase):
             await index.run("INSERT INTO tgrass_tasks(user_id,offer_id,status,from_gate,net_units) "
                             "VALUES(2,?,'done',1,10400)", (i,))
         await index.finish_gate(self.bot, 2, exhausted=True)
-        self.assertEqual((await index.get_user(1))["balance"], 1.5)
-        self.assertIn("<b>1.5</b> ⭐", self.bot.send_message.await_args.args[1])
+        self.assertEqual((await index.get_user(1))["balance"], 3)
+        self.assertIn("<b>+3 ⭐</b>", self.bot.send_message.await_args.args[1])
 
-    async def test_five_integrations_before_settlement(self):
+    async def test_mgram_paid_after_verification(self):
         for i in range(5):
             await index.run("INSERT INTO ext_tasks(user_id,provider,ext_id,status,from_gate,net_units,mg_payout) "
                             "VALUES(2,'mgram',?,'done',1,0,'verifying')", (str(i),))
         await index.finish_gate(self.bot, 2)
-        await index.try_pay_referrer(self.bot, 2)
+        self.assertEqual((await index.get_user(1))["balance"], 0)
+        self.bot.send_message.assert_not_awaited()
+        rows = await index.fetchall("SELECT * FROM ext_tasks")
+        answers = {"0": {"status": "completed", "payout": "paid", "earned": "1.25"}}
+        with patch.object(index, "mg_check_batch", return_value=answers):
+            await index.mg_settle(self.bot, 2, rows)
+            await index.mg_settle(self.bot, 2, rows)
+        self.assertEqual(await index.gate_revenue(2), 10000)
         self.assertEqual((await index.get_user(1))["balance"], 3)
         self.bot.send_message.assert_awaited_once()
 
-    def test_sponsor_break_even(self):
-        # 3 × 104 + 3 × 30 = 402 копейки.
-        for cost, expected in ((133, 300), (134, 300), (135, 150)):
-            with self.subTest(cost=cost):
-                self.assertEqual(index.sponsor_bonus_cents(3, 3, cost), expected)
-        self.assertEqual(index.sponsor_bonus_cents(4, 1, 155), 150)
-        self.assertEqual(index.sponsor_bonus_cents(5, 0, 155), 300)
-        self.assertEqual(index.sponsor_bonus_cents(0, 7, 50), 100)
+    async def test_threshold_ignores_own_tasks_refunds_and_unpaid(self):
+        await index.run("INSERT INTO tasks(id,kind,url,gate) VALUES(1,'bot','https://t.me/own',1)")
+        await index.run("INSERT INTO user_tasks(user_id,task_id,status,from_gate,own_check) "
+                        "VALUES(2,1,'done',1,1)")
+        await index.run("INSERT INTO tgrass_tasks(user_id,offer_id,status,from_gate,net_units,penalized) "
+                        "VALUES(2,1,'done',1,9999,0),(2,2,'done',1,11000,1),(2,3,'done',0,12000,0)")
+        for i, flag in enumerate(("none", "refunded", "verifying")):
+            await index.run("INSERT INTO ext_tasks(user_id,provider,ext_id,status,from_gate,net_units,mg_payout) "
+                            "VALUES(2,'mgram',?,'done',1,15000,?)", (str(i), flag))
+        await index.finish_gate(self.bot, 2, exhausted=True)
+        self.assertEqual(await index.gate_revenue(2), 9999)
+        self.assertEqual((await index.book_data("all"))["net"], 21999)
+        self.assertEqual((await index.get_user(1))["balance"], 0)
+        self.bot.send_message.assert_not_awaited()
+        await index.run("UPDATE tgrass_tasks SET net_units=10000 WHERE offer_id=1")
+        await index.try_pay_referrer(self.bot, 2)
+        self.assertEqual((await index.get_user(1))["balance"], 3)
 
-    async def test_configured_star_cost(self):
+    async def test_empty_gate_premium(self):
+        await index.run("UPDATE users SET premium=1 WHERE id=2")
+        await index.try_pay_referrer(self.bot, 2)
+        self.bot.send_message.assert_not_awaited()
+        await index.finish_gate(self.bot, 2, exhausted=True)
+        self.assertEqual((await index.get_user(1))["balance"], 3)
+
+    async def test_telegram_profiles_without_subscriptions(self):
+        for uid, (chat, gifts, expected, target) in enumerate((
+            ({"rating": {"level": 2}}, [], 3, 5),
+            ({}, [{"type": "unique"}], 3, 5),
+            ({"unique_gift_colors": {"model_custom_emoji_id": "1"}}, [], 3, 5),
+            ({"rating": {"level": 1}}, [{"type": "regular"}], 0, 7),
+            (None, [], 0, 5),
+        ), start=3):
+            tg = User(id=uid, first_name="User", is_bot=False)
+            parent = await index.get_user(1)
+            await index.get_or_create_user(tg, parent["ref_code"])
+
+            async def telegram(url, headers, data, chat=chat, gifts=gifts):
+                result = chat if url.endswith("/getChat") else {"gifts": gifts}
+                return 200, {"ok": True, "result": result}
+
+            with patch.object(index, "BOT_TOKEN", "mock"), patch.object(index, "ext_post", side_effect=telegram):
+                self.assertEqual(await index.gate_limit(uid, tg), target)
+                self.assertTrue(await index.finish_gate(self.bot, uid, exhausted=True))
+            self.assertEqual((await index.get_user(1))["balance"] - parent["balance"], expected)
+
+    async def test_no_projected_income_for_unknown_rates(self):
         await index.run("UPDATE settings SET value='1.48' WHERE key='star_cost'")
         await self.subscribe(1)
         for i in range(4):
             await index.run("INSERT INTO tgrass_tasks(user_id,offer_id,status,from_gate) "
                             "VALUES(2,?,'done',1)", (i,))
         await index.finish_gate(self.bot, 2)
-        self.assertEqual((await index.get_user(1))["balance"], 3)
+        self.assertEqual((await index.get_user(1))["balance"], 0)
 
     async def test_first_menu_then_start_and_earn(self):
         tg = User(id=2, first_name="B", is_bot=False)
@@ -236,10 +312,23 @@ class BotTests(unittest.IsolatedAsyncioTestCase):
         callback.message.reply_markup = None
         message = callback.message
         message.from_user = tg
+        message.chat.id = 2
+        message.answer.return_value.message_id = 88
         job = dict(id=45, provider="mgram", kind="channel", link="https://t.me/example", mg_quote=130)
         with patch.object(index, "next_section_task", return_value=("ext", job)):
             await index.gate_check(callback)
-            first = [call.args[0] for call in message.answer.await_args_list]
+            initial = message.answer.await_args_list
+            self.assertEqual(len(initial), 2)
+            self.assertEqual(initial[1].args[0], index.POLICY_TEXT)
+            self.assertIn(index.POLICY_URL, initial[1].args[0])
+            button = initial[1].kwargs["reply_markup"].inline_keyboard[0][0]
+            self.assertEqual(button.text, "✅ Принимаю и согласен")
+            self.assertEqual(button.callback_data, "gate:accept")
+            message.message_id = 88
+            await index.accept_policy(callback, AsyncMock())
+            await index.accept_policy(callback, AsyncMock())
+            self.assertTrue((await index.get_user(2))["policy_at"])
+            first = [call.args[0] for call in message.answer.await_args_list if call.args[0] != index.POLICY_TEXT]
             self.assertEqual(len(first), 4)
             self.assertIn("Спасибо за подписку!", first[0])
             self.assertIn("3 дней", first[0])
@@ -283,6 +372,7 @@ class BotTests(unittest.IsolatedAsyncioTestCase):
         c.from_user = User(id=2, first_name="B", is_bot=False)
         c.message.chat.id = 2
         c.message.message_id = 91
+        c.message.answer.return_value.message_id = 92
         with patch.object(index, "limited_pending", return_value=[("own", {"url":"https://t.me/channel"})]), \
                 patch.object(index, "inspect_gate", return_value=True):
             await index.gate_check(c)
@@ -295,16 +385,18 @@ class BotTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.bot.delete_message.await_count, 2)
         self.assertIsNone(await index.fetchone("SELECT * FROM gate_prompt WHERE user_id=2"))
 
-    async def test_background_removes_prompt_and_opens_menu(self):
+    async def test_background_removes_prompt_and_waits_for_policy(self):
         await index.run("INSERT INTO gate_prompt VALUES(2,2,31)")
         await self.subscribe(5)
         sent = self.bot.send_message.return_value
         sent.bot = self.bot
+        sent.chat.id = 2
+        sent.answer.return_value.message_id = 32
         with patch.object(index, "send_task") as task:
             await index.finish_gate(self.bot, 2, background=True)
-            task.assert_awaited_once()
+            task.assert_not_awaited()
         self.bot.delete_message.assert_awaited_once_with(chat_id=2, message_id=31)
-        self.assertEqual(sent.answer.await_args_list[0].args[0], "⭐")
+        self.assertEqual(sent.answer.await_args_list[0].args[0], index.POLICY_TEXT)
 
     async def test_prompt_delete_fallback(self):
         await index.run("INSERT INTO gate_prompt VALUES(2,2,31)")
@@ -343,12 +435,13 @@ class BotTests(unittest.IsolatedAsyncioTestCase):
             c = AsyncMock()
             c.bot, c.from_user = self.bot, tg
             c.message.chat.id, c.message.message_id = 2, 70
+            c.message.answer.return_value.message_id = 71
             await index.gate_check(c)
             own.assert_not_awaited()
             reserve.assert_not_awaited()
             self.assertEqual((await index.get_user(2))["gate_ok"], 1)
             self.assertEqual((await index.activity(2))["ext"], 4 if unavailable else 7)
-            self.assertEqual((await index.get_user(1))["balance"], 1.5 if unavailable else 3)
+            self.assertEqual((await index.get_user(1))["balance"], 3)
             self.assertEqual((await index.get_user(2))["balance"], 0)
 
     async def test_mgram_three_tgrass_four(self):

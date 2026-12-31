@@ -59,6 +59,26 @@ class SupportTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(calls[-2].text, "Заявка на вывод #1 — выполнена.")
         self.assertIn("Опишите вопрос", calls[-1].text)
 
+    async def test_admin_withdrawal_callbacks(self):
+        await index.get_or_create_user(User(id=2, first_name="Owner", is_bot=False))
+        await index.run("UPDATE users SET gate_ok=1,policy_at=CURRENT_TIMESTAMP WHERE id=2")
+        await index.run("INSERT INTO withdrawals(user_id,recipient,gift,amount,created_at) "
+                        "VALUES(2,'@Owner','15 ⭐',15,?)", (index.now(),))
+        calls = await self.send(self.admin, click="a:wdv:1")
+        actions = {b.callback_data for row in calls[-1].reply_markup.inline_keyboard for b in row}
+        self.assertTrue({"wrefresh:1", "wcancel:keep:1", "wcancel:waive:1", "wp:1"} <= actions)
+        with patch.object(index, "check_unsubs") as probe:
+            await self.send(2, click="wrefresh:1")
+            probe.assert_not_awaited()
+            await self.send(self.admin, click="wrefresh:1")
+            self.assertEqual(probe.await_args.kwargs["owner_id"], 2)
+        preview = await self.send(self.admin, click="wcancel:keep:1")
+        token = preview[0].reply_markup.inline_keyboard[0][0].callback_data
+        await self.send(2, click=token)
+        self.assertEqual((await index.get_user(2))["balance"], 0)
+        await self.send(self.admin, click=token)
+        self.assertEqual((await index.get_user(2))["balance"], 15)
+
     async def test_support_conversation(self):
         for tid, topic in enumerate(index.SUPPORT_TOPICS, 1):
             calls = await self.send(2, click="sup:topic:" + topic)
@@ -90,12 +110,42 @@ class SupportTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_menu_cancels_input(self):
         await index.get_or_create_user(User(id=2, first_name="Test", is_bot=False))
-        await index.run("UPDATE users SET gate_ok=1 WHERE id=2")
+        await index.run("UPDATE users SET gate_ok=1,policy_at=CURRENT_TIMESTAMP WHERE id=2")
         await self.send(2, click="sup:topic:idea")
         await self.send(2, "Первое")
         calls = await self.send(2, index.B_PROFILE)
         self.assertIn("Ваш профиль", calls[-1].text)
+        button = calls[-1].reply_markup.inline_keyboard[0][0]
+        self.assertEqual(button.text, "📄 Полит.конф")
+        self.assertEqual(button.url, index.POLICY_URL)
         self.assertIsNone(await index.fetchone("SELECT * FROM support_cases"))
+
+    async def test_policy_blocks_old_keyboard_and_stale_buttons(self):
+        await index.get_or_create_user(User(id=2, first_name="Test", is_bot=False))
+        await self.send(2, click="gate:accept")
+        self.assertIsNone((await index.get_user(2))["policy_at"])
+        await index.run("UPDATE users SET gate_ok=1 WHERE id=2")
+        self.api.return_value = AsyncMock(message_id=93)
+        calls = await self.send(2, index.B_PROFILE)
+        self.assertEqual([m.text for m in calls], [index.POLICY_TEXT])
+        self.api.return_value = AsyncMock(message_id=94)
+        calls = await self.send(2, "/start")
+        self.assertEqual(calls[0].text, index.POLICY_TEXT)
+        self.assertEqual(calls[1].message_id, 93)
+        self.api.return_value = True
+        await self.send(2, click="gate:accept", message_id=93)
+        await self.send(2, click="gate:accept", message_id=94, chat={"id": -20, "type": "group"})
+        self.assertIsNone((await index.get_user(2))["policy_at"])
+        with patch.object(index, "send_task") as task:
+            await self.send(2, click="gate:accept", message_id=94)
+            await self.send(2, click="gate:accept", message_id=94)
+            task.assert_awaited_once()
+        self.assertTrue((await index.get_user(2))["policy_at"])
+        calls = await self.send(2, index.B_PROFILE)
+        self.assertIn("Ваш профиль", calls[-1].text)
+        with patch.object(index, "can_reset", return_value=True):
+            await self.send(2, "/e")
+        self.assertIsNone((await index.get_user(2))["policy_at"])
 
     async def test_support_text_in_one_message(self):
         calls = await self.send(2, click="sup:topic:idea")

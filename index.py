@@ -3,22 +3,22 @@
 Реферальный бот со звёздами — версия для Vercel (webhook + хранение базы в Redis/Upstash).
 Работает через api/index.py (FastAPI). Локально не запускается (нет polling).
 
-Flowly 42. Существующая база сохраняется. Окно MGram ОП (установи максимум 5 в самом MGram) → TGrass → свои.
+Flowly 45. Существующая база сохраняется. Окно MGram ОП (установи максимум 5 в самом MGram) → TGrass → свои.
 MGRAM_KEY нужен и для сверки ОП, и для отдельных заданий. При входе не вызываем /tasks.
 Без task_ids метод /tasks/check показывает последний список, если MGram его передал.
 Последний список может не содержать автоматическую ОП. При no_list продолжаем без второго списка.
-Когда доступные места закончились, открывается меню. При недоборе засчитываем все доступные подтверждённые подписки.
+При первом входе после проверки подписок перед меню запрашиваем согласие с правилами. При недоборе засчитываем все доступные подтверждённые подписки.
 Если MGRAM_KEY не задан, интеграция отключена, вход начинается с TGrass.
 5 мест при Premium, уровне от 2, видимом уникальном подарке или недоступном профиле.
 Иначе 7. Если MGram дал все 5, других спонсоров не добавляем при любом профиле.
-Комиссия 20% для трёх платформ. Проверь в «Экономике» цену звезды и порог.
+Комиссия 20% для трёх платформ. Проверь в «Экономике» цену звезды и тарифы.
 Первый час после выдачи cron проверяет окно и показанные задания трёх интеграций.
 Кнопки проверки работают и позднее. Собственных ботов проверяем по кнопке.
 Проверенные задания дают 0,25 ⭐, даже если оплата MGram ещё не поступила.
 Суммы MGram берём из earned при payout=paid. TGrass и PiarFlow — расчёт по настройкам.
 Статусы партнёров дают оценку выручки, не банковское подтверждение.
 Бухгалтерия в админке считает по дате регистрации приглашённых и текущей стоимости звезды.
-Проверенный доступ к своему боту даёт прогноз 0,29 ₽. Собственный канал — 0 ₽.
+Свои спонсоры дают 0 ₽. Бонус 3 ⭐ за Premium, видимый NFT, уровень от 2 или от 1 ₽ за подписки после комиссии.
 Задай WD_CHANNEL_ID для закрытого канала заявок и CRON_SECRET для планировщика.
 Планировщик вызывает GET /api/cron раз в 1–5 минут с Authorization: Bearer <CRON_SECRET>.
 Поддержка доступна по /support. У админа есть кнопки «Тикеты» и «Бухгалтерия».
@@ -30,7 +30,7 @@ OWN_BOT_1_URL, OWN_BOT_1_TOKEN и аналогично до 7. Использу�
 уже была выдана награда за этого реферала (теряет ровно столько, сколько получил). Если награду
 не выдавали — пригласивший не штрафуется, но награда за этого реферала больше не выдаётся.
 Отписка от обычного задания штрафует только исполнителя.
-Размер награды можно задать индивидуально (админ-панель → Пользователи).
+Заявки на вывод обрабатывает администратор. Штрафы списываются с текущего баланса один раз.
 
 КАК ДОБАВИТЬ СВОЙ КАНАЛ В ОКНО ПОДПИСКИ:
  Админ-панель → 📌 Каналы в окне подписки → ➕ Добавить канал.
@@ -599,8 +599,9 @@ async def init_db():
     ver = await fetchone("SELECT value FROM settings WHERE key='schema_v'")
     if ver and ver["value"] == SCHEMA_V:
         return
-    if ver and ver["value"] in ("29", "30"):
-        # Только повторная проверка зависших бонусов, без изменения тарифов.
+    if ver and ver["value"] in ("29", "30", "31", "32"):
+        # Добавляем поля без пересчёта старых выплат и изменения тарифов.
+        await migrate_db()
         await db.batch([
             ("UPDATE users SET ref_due=1 WHERE gate_ok=1 AND ref_wait=1 "
              "AND ref_paid=0 AND ref_penalized=0 AND referrer_id IS NOT NULL AND banned=0", ()),
@@ -800,35 +801,14 @@ def ref_link(code: str) -> str:
     return f"https://t.me/{BOT_USERNAME}?start={code}"
 
 
-async def ref_reward_for(u) -> float:
-    """Награда за реферала для пригласившего u: индивидуальная (если задана в админке) или общая."""
-    if u is not None and u["ref_reward_custom"] is not None:
-        return min(3.0, float(u["ref_reward_custom"]))
-    return min(3.0, await get_setting("ref_reward"))
-
-
-async def revenue_target(u=None):
-    if u is not None and u["ref_rub_custom"] is not None:
-        return cents(u["ref_rub_custom"])*100
-    return cents(await get_setting("ref_rub"))*100
-
-
-async def bonus_target(parent, paid=0):
-    # Минимум на 1 звезду плюс уже начисленные награды за задания.
-    cost,_ = await pricing()
-    floor = MARGIN_UNITS+(100+paid)*cost
-    return max(await revenue_target(parent),floor)
+REF_BONUS_CENTS = 300
+MIN_GATE_NET = 10_000  # 1 ₽ после комиссии, в единицах net_units
+BONUS_RULE = ("3 ⭐ за реферала с Premium, видимым NFT или уровнем Telegram от 2. "
+              "Для остальных нужен доход от обязательных подписок от 1 ₽ после комиссии.")
 
 
 async def mg_percent():
     return 80
-
-
-async def held_mgram(uid):
-    return await fetchone("SELECT COUNT(*) n,COALESCE(SUM(mg_quote),0) quoted FROM ext_tasks "
-                          "WHERE user_id=? AND status='done' AND provider='mgram' "
-                          "AND mg_payout='verifying' AND penalized=0",(uid,))
-
 
 
 async def pending_gate_mg(uid):
@@ -836,24 +816,8 @@ async def pending_gate_mg(uid):
         "AND provider='mgram' AND status='done' AND mg_payout='verifying' AND penalized=0",(uid,)))["n"]
 
 
-async def needs_more(uid):
-    u=await get_user(uid)
-    if not u or u["ref_paid"] or u["ref_penalized"] or not u["ref_wait"]:
-        return False
-    a=await activity(uid)
-    if u["gate_job_goal"]:
-        if a["tasks"]<u["gate_job_goal"]:
-            return True
-    elif a["ext"]>=5 or not a["own"] or await pending_gate_mg(uid):
-        return False
-    data=await revenue(uid)
-    target=await bonus_target(await get_user(u["referrer_id"]),data["paid"])
-    hold=await held_mgram(uid)
-    return data["net"] < target and (not hold["n"] or data["net"]+hold["quoted"]*await mg_percent()<target)
-
-
 async def ref_text(u) -> str:
-    rr = fmt(await ref_reward_for(u))
+    rr = fmt(REF_BONUS_CENTS / 100)
     cnt = await ref_count(u["id"])
     link = html.escape(ref_link(u["ref_code"]), quote=True)
     return (
@@ -1194,10 +1158,8 @@ async def activity(uid, referrals=False):
 
 
 # Единицы учёта: цена звезды в копейках, награда в сотых долях звезды.
-# Произведение — в 1/10000 рубля. Округление бюджета всегда вниз.
+# Произведение — в 1/10000 рубля.
 PARTNERS = {"tgrass": ("TGrass", 80), "piarflow": ("PiarFlow", 80), "mgram": ("MGram", 80)}
-MARGIN_UNITS = 5000  # 0,50 ₽ на автоматический бонус
-
 
 
 def cents(v):
@@ -1213,14 +1175,6 @@ async def pricing():
     def read(k):
         return cents(values.get(k, DEFAULT_SETTINGS[k]))
     return read("star_cost"), {p: read("rate_"+p)*pct for p, (_,pct) in PARTNERS.items() if p!="mgram"}
-
-
-def ref_budget(net, paid, cost, cap, margin=MARGIN_UNITS):
-    if not cost:
-        return 0
-    left = max(0, (net-margin)//cost - paid)
-    budget = min(left, cents(cap))
-    return next((tier for tier in (300,150,100) if tier <= budget), 0)
 
 
 async def offer_reward(provider):
@@ -1261,42 +1215,29 @@ FINANCE_ROWS = """
     SELECT user_id, 'tgrass' AS provider, net_units, task_cents, penalized, from_gate, recovered_cents
     FROM tgrass_tasks WHERE status='done' AND net_units IS NOT NULL
     UNION ALL
-    SELECT user_id, provider, CASE WHEN provider='piarflow' AND net_percent=97 THEN net_units*80/97
+    SELECT user_id, provider, CASE
+             WHEN provider='mgram' AND COALESCE(mg_payout,'')!='paid' THEN 0
+             WHEN provider='test' THEN 0
+             WHEN provider='piarflow' AND net_percent=97 THEN net_units*80/97
              ELSE net_units END AS net_units, task_cents, penalized, from_gate, recovered_cents
     FROM ext_tasks WHERE status='done' AND net_units IS NOT NULL
     UNION ALL SELECT user_id,'own_task',0,task_cents,penalized,from_gate,recovered_cents
         FROM user_tasks WHERE status='done' AND task_cents>0
     UNION ALL SELECT user_id,'flyer',0,task_cents,penalized,from_gate,recovered_cents
         FROM flyer_tasks WHERE status='done' AND task_cents>0
-    UNION ALL
-    SELECT user_id,'own_bot',2900,0,0,1,0 FROM (
-        SELECT a.user_id,LOWER(TRIM(t.url,'/')) AS bot_url
-        FROM user_tasks a JOIN tasks t ON t.id=a.task_id
-        WHERE a.status='done' AND a.own_check=1 AND a.from_gate=1 AND COALESCE(a.penalized,0)=0
-        GROUP BY a.user_id,LOWER(TRIM(t.url,'/'))
-    )
 """
 
 
-async def revenue(uid):
-    return await fetchone(f"""
-        SELECT COUNT(CASE WHEN provider='own_bot' THEN 1 END) own_bots,
-               COUNT(CASE WHEN provider!='own_bot' AND net_units>0 AND COALESCE(penalized,0)=0 THEN 1 END) n,
-               COALESCE(SUM(CASE WHEN COALESCE(penalized,0)=0 THEN net_units ELSE 0 END),0) net,
-               COALESCE(SUM(task_cents),0) paid
-        FROM ({FINANCE_ROWS}) WHERE user_id=?""", (uid,))
+async def gate_revenue(uid):
+    """Только подтверждённые обязательные действия, без заданий и своих спонсоров."""
+    row = await fetchone(f"""
+        SELECT COALESCE(SUM(net_units), 0) net FROM ({FINANCE_ROWS})
+        WHERE user_id=? AND from_gate=1 AND COALESCE(penalized,0)=0
+          AND provider IN ('mgram','tgrass','piarflow')""", (uid,))
+    return row["net"]
 
 
-def sponsor_bonus_cents(external, own, star_cost):
-    """Расчёт для бонуса в копейках, отдельно от отчёта о выплатах партнёров."""
-    if not external:
-        return 100 if own else 0
-    # Прогноз по одной ставке для всех интеграций, без повторного вычета комиссии.
-    net = external * 130 * PARTNERS["tgrass"][1] + own * 3000
-    return 300 if star_cost > 0 and net >= 300 * star_cost else 150
-
-
-async def try_pay_referrer(bot, uid, exhausted=False):
+async def try_pay_referrer(bot, uid):
     u = await get_user(uid)
     if not u or not u["referrer_id"] or u["ref_paid"] or u["ref_penalized"] or not u["gate_ok"]:
         return
@@ -1304,41 +1245,28 @@ async def try_pay_referrer(bot, uid, exhausted=False):
     if not parent or parent["id"] == uid:
         await run("UPDATE users SET ref_due=0 WHERE id=?", (uid,))
         return
-    a = await activity(uid)
-    confirmed = a["own"] + a["ext"]
-    complete = a["ext"] >= EXTERNAL_GATE_MIN or confirmed >= (u["gate_target"] or 5)
-    # При нехватке спонсоров окно уже закрыто после проверки всех доступных.
-    if u["gate_job_goal"] and confirmed and not await gate_pending(uid):
-        complete = True
-    goal = 0 if complete else (u["gate_job_goal"] or 0)
-    if goal:
-        if a["tasks"]<goal:
-            await run("UPDATE users SET ref_wait=1, ref_due=0 WHERE id=? AND ref_paid=0",(uid,))
-            return
-    elif not complete:
-        await run("UPDATE users SET ref_due=0 WHERE id=?", (uid,))
+
+    # Telegram не сообщает дату создания аккаунта. Число мест в окне
+    # и дата первого запуска бота не подтверждают статус профиля.
+    net = await gate_revenue(uid)
+    qualifies = u["premium"] or u["profile_bonus"]
+    if net < MIN_GATE_NET and not qualifies and u["profile_bonus"] is None:
+        # Старые записи и повторная попытка после недоступности Telegram.
+        qualifies = await check_profile_bonus(uid)
+    details = f"Обязательные подписки после комиссии: {net/10000:.4f} ₽"
+    if qualifies:
+        details += " · Premium, NFT или уровень от 2"
+    elif net < MIN_GATE_NET:
+        waiting = bool(await pending_gate_mg(uid))
+        await run("UPDATE users SET ref_wait=?, ref_due=0, score=NULL, score_info=? WHERE id=? AND ref_paid=0",
+                  (int(waiting), details, uid))
         return
-    score = None
-    cap = await ref_reward_for(parent)
-    details = f"При входе от интеграций: {a['ext']}, своих: {a['own']}. Заданий после входа: {a['tasks']}"
-    cost, _ = await pricing()
-    if complete:
-        award = min(sponsor_bonus_cents(a["ext"], a["own"], cost), cents(cap))
-    else:
-        # Вход без единой подтверждённой подписки: прежняя проверка заданий.
-        data = await revenue(uid)
-        award = ref_budget(data["net"], data["paid"], cost, cap)
-        if data["net"] < await bonus_target(parent, data["paid"]) or await pending_gate_mg(uid):
-            award = 0
-    if award <= 0:
-        await run("UPDATE users SET ref_wait=1, ref_due=0, score=?, score_info=? WHERE id=?",
-                  (score, details, uid))
-        return
+    award = REF_BONUS_CENTS
     amount = award / 100
     cur, _, receipt = await db.batch([
-        ("UPDATE users SET ref_paid=1, ref_wait=0, ref_due=0, ref_paid_amount=?, ref_new_cents=?, score=?, score_info=? "
+        ("UPDATE users SET ref_paid=1, ref_wait=0, ref_due=0, ref_paid_amount=?, ref_new_cents=?, score=NULL, score_info=? "
          "WHERE id=? AND ref_paid=0 AND ref_penalized=0 AND referrer_id=? AND gate_ok=1",
-         (amount, award, score, details, uid, parent["id"])),
+         (amount, award, details, uid, parent["id"])),
         ("UPDATE users SET balance=ROUND(balance+?,8), earned=ROUND(earned+?,8) WHERE id=? AND changes()=1",
          (amount, amount, parent["id"])),
         ("INSERT INTO notices(recipient,ref,amount) SELECT ?,?,? WHERE changes()=1",
@@ -1364,15 +1292,9 @@ async def deliver_notice(bot,nid):
         amount = fmt(row["amount"]/100)
         text = (f"✅ Пользователь {name} подписался на спонсоров!\n\n"
                 f"Начислено: <b>+{amount} ⭐</b>")
-        if u["gate_target"] == 7 and row["amount"] in (100, 150):
-            text = ("❗️ <b>Реферал попал под подозрение</b>\n\n"
-                    f"Аккаунт {name} похож на бота, поэтому награда за него снижена.\n\n"
-                    f"Начислено: <b>{amount}</b> ⭐\n\n"
-                    f'Не согласны? <a href="{HELP_LINK}">Напишите в поддержку</a>.')
     try:
         if row["attempts"] and row["ref"] is not None:
             opts={"parse_mode":None}
-            text=text.replace(f'<a href="{HELP_LINK}">Напишите в поддержку</a>',f"Напишите в поддержку: {HELP_LINK}")
             text=html.unescape(text.replace("<b>","").replace("</b>",""))
         await asyncio.wait_for(bot.send_message(row["recipient"],text,**opts),5)
     except Exception as exc:
@@ -1419,51 +1341,28 @@ async def complete_task(bot: Bot, uid: int, t):
 
 # ============================== ШТРАФЫ ЗА ОТПИСКУ ==============================
 def _charge_penalty(conn, uid, amount, reason, source_uid, tracked_cents):
-    """Только внутри общей транзакции. Возврат резерва не увеличивает earned."""
+    """Списываем один раз с текущего баланса. Резерв остаётся до решения администратора."""
     if amount <= 0 or not math.isfinite(amount):
         return None
     row = conn.execute("SELECT balance FROM users WHERE id=?", (uid,)).fetchone()
     if not row:
         raise RuntimeError("Не найден получатель штрафа")
-    pending = conn.execute("SELECT id,amount FROM withdrawals WHERE user_id=? AND status='pending' ORDER BY id",
-                           (uid,)).fetchall()
-    refund = sum(w["amount"] for w in pending)
-    available = round(row["balance"] + refund, 8)
+    available = row["balance"]
     debit = amount if PENALTY_ALLOW_NEGATIVE else min(amount,max(0,available))
     balance = round(available-debit,8)
     # Долг и штраф сверх начисленной награды не являются прибылью.
     recovered = min(tracked_cents, cents(max(0,min(available,debit))))
     entry = conn.execute(
         "INSERT INTO penalty_log(user_id,source_uid,reason,amount,refund,before_balance,after_balance,recovered,created_at) "
-        "VALUES(?,?,?,?,?,?,?,?,?)", (uid,source_uid,reason,debit,refund,row["balance"],balance,recovered,now()))
-    if pending:
-        changed = conn.execute("UPDATE withdrawals SET status='cancelled',penalty_id=? "
-                               "WHERE user_id=? AND status='pending'",(entry.lastrowid,uid))
-        if changed.rowcount != len(pending):
-            raise RuntimeError("Изменился список заявок")
+        "VALUES(?,?,?,?,0,?,?,?,?)", (uid,source_uid,reason,debit,available,balance,recovered,now()))
     conn.execute("UPDATE users SET balance=?, earned=ROUND(earned-?,8) WHERE id=?",
                  (balance,debit if reason=="ref" else 0,uid))
-    return dict(uid=uid, amount=debit, reason=reason, refund=refund, balance=balance,
-                before=row["balance"], pending=pending, recovered=recovered)
+    return dict(uid=uid, amount=debit, balance=balance, recovered=recovered, log_id=entry.lastrowid)
 
 
 async def _report_penalty(bot, charge, description):
-    ids = ", ".join(f"#{r['id']}" for r in charge["pending"])
-    text = f"⚠️ {description}\n"
-    if ids:
-        reason = "Отменена заявка" if len(charge["pending"])==1 else "Отменены заявки"
-        text += (f"{reason} на вывод: {ids}.\n"
-                 f"Было на балансе: {fmt(charge['before'])} ⭐\n"
-                 f"Возвращено за заявки: +{fmt(charge['refund'])} ⭐\n")
-    text += f"Штраф: −{fmt(charge['amount'])} ⭐\nБаланс: <b>{fmt(charge['balance'])} ⭐</b>"
-    if ids:
-        for w in charge["pending"]:
-            notice = (f"⛔️ <b>Заявка #{w['id']} автоматически отменена</b>\n"
-                      f"Не выплачивать. Пользователь <code>{charge['uid']}</code>\n"
-                      f"Возврат по этой заявке: {fmt(w['amount'])} ⭐\n{description}")
-            await remove_withdrawal_posts(bot,w["id"],notice)
-        for aid in ADMIN_IDS:
-            await notify_referrer(bot,aid,f"⛔️ Не выплачивать {ids} · ID {charge['uid']}\n{text}")
+    text = (f"⚠️ {description}\nШтраф: −{fmt(charge['amount'])} ⭐\n"
+            f"Баланс: <b>{fmt(charge['balance'])} ⭐</b>")
     await notify_referrer(bot,charge["uid"],text)
 
 
@@ -1499,6 +1398,10 @@ async def apply_unsub_penalty(bot: Bot, uid: int, link: str, table: str, where: 
         tracked = action["task_cents"] or 0
         direct = _charge_penalty(conn,uid,gate_pen if action["from_gate"] else task_pen,
                                  "gate" if action["from_gate"] else "task",uid,tracked)
+        if direct:
+            key = action["task_id"] if table == "user_tasks" else action["id"]
+            conn.execute("UPDATE penalty_log SET source_table=?,source_key=?,inviter_id=? WHERE id=?",
+                         (table, key, user_row["referrer_id"], direct["log_id"]))
         if direct and direct["recovered"]:
             conn.execute(f"UPDATE {table} SET recovered_cents=? WHERE ({where}) AND user_id=?",
                          (direct["recovered"],*args,uid))
@@ -1531,10 +1434,13 @@ async def check_unsubs_if_due(bot: Bot):
         logging.exception("auto unsub check")
 
 
-async def check_unsubs(bot: Bot, budget: float = None) -> list:
+async def check_unsubs(bot: Bot, budget: float = None, *, owner_id=None) -> list:
     """Проверяет отписки. Возвращает строки отчёта (для /unsub и логов)."""
     days = int(await get_setting("unsub_days"))
     cutoff = (datetime.now() - timedelta(days=days)).strftime("%Y-%m-%d")
+    # Обновление одной заявки не должно запускать проверки посторонних пользователей.
+    scope = " AND (u.id=? OR u.referrer_id=?)" if owner_id is not None else ""
+    params = (cutoff, owner_id, owner_id) if scope else (cutoff,)
     budget = budget or UNSUB_BUDGET
     report = []
     deadline = time.monotonic() + budget
@@ -1556,8 +1462,8 @@ async def check_unsubs(bot: Bot, budget: float = None) -> list:
             "SELECT ut.user_id, ut.task_id, t.chat_id, t.url FROM user_tasks ut "
             "JOIN tasks t ON t.id=ut.task_id JOIN users u ON u.id=ut.user_id "
             "WHERE ut.status='done' AND ut.penalized=0 AND t.kind='channel' "
-            f"AND t.chat_id IS NOT NULL AND t.chat_id!='' {REFC} AND ut.day>=? "
-            "ORDER BY COALESCE(ut.day,'') ASC, RANDOM() LIMIT 100", (cutoff,))
+            f"AND t.chat_id IS NOT NULL AND t.chat_id!='' {REFC} AND ut.day>=?{scope} "
+            "ORDER BY COALESCE(ut.day,'') ASC, RANDOM() LIMIT 100", params)
         errs = 0
         asked = 0
         last_err = ""
@@ -1616,8 +1522,8 @@ async def check_unsubs(bot: Bot, budget: float = None) -> list:
         rows = await fetchall(
             "SELECT f.* FROM flyer_tasks f JOIN users u ON u.id=f.user_id "
             "WHERE f.status='done' AND f.penalized=0 AND f.task='subscribe channel' "
-            f"{REFC} AND f.day>=? "
-            "ORDER BY COALESCE(f.checked_at,'') ASC, f.id ASC LIMIT 200", (cutoff,))
+            f"{REFC} AND f.day>=?{scope} "
+            "ORDER BY COALESCE(f.checked_at,'') ASC, f.id ASC LIMIT 200", params)
         pairs = await probe(rows, lambda r: flyer_call("check_task", {"signature": r["signature"]}))
         return await settle("flyer_tasks", rows, pairs, "url",
                             lambda r, x: x.get("result") in ("incomplete", "abort"),
@@ -1627,8 +1533,8 @@ async def check_unsubs(bot: Bot, budget: float = None) -> list:
         rows = await fetchall(
             "SELECT g.* FROM tgrass_tasks g JOIN users u ON u.id=g.user_id "
             "WHERE g.status='done' AND g.penalized=0 AND COALESCE(g.kind,'') NOT IN ('bot','resource','miniapp') "
-            f"{REFC} AND g.day>=? "
-            "ORDER BY COALESCE(g.checked_at,'') ASC, g.id ASC LIMIT 200", (cutoff,))
+            f"{REFC} AND g.day>=?{scope} "
+            "ORDER BY COALESCE(g.checked_at,'') ASC, g.id ASC LIMIT 200", params)
         pairs = await probe(rows, lambda r: tgrass_call("check", {"tg_user_id": r["user_id"], "offer_id": r["offer_id"]}))
         return await settle("tgrass_tasks", rows, pairs, "link",
                             lambda r, x: x.get("status") == "not_subscribed",
@@ -1638,8 +1544,8 @@ async def check_unsubs(bot: Bot, budget: float = None) -> list:
         rows = await fetchall(
             "SELECT e.* FROM ext_tasks e JOIN users u ON u.id=e.user_id "
             "WHERE e.status='done' AND e.penalized=0 AND COALESCE(e.kind,'') NOT IN ('bot','resource','miniapp') AND e.provider!='test' AND (e.provider!='mgram' OR e.mg_payout IS NULL) "
-            f"{REFC} AND e.day>=? "
-            "ORDER BY COALESCE(e.checked_at,'') ASC, e.id ASC LIMIT 200", (cutoff,))
+            f"{REFC} AND e.day>=?{scope} "
+            "ORDER BY COALESCE(e.checked_at,'') ASC, e.id ASC LIMIT 200", params)
         pairs = await probe(rows, lambda r: EXT_CHECK[r["provider"]](r["user_id"], r))
         # у Flowly после выполнения «not_subscribed» означает, что пользователь ушёл
         return await settle("ext_tasks", rows, pairs, "link",
@@ -1647,7 +1553,7 @@ async def check_unsubs(bot: Bot, budget: float = None) -> list:
                             lambda r, x: f"{r['provider']}:{x[0]}")
 
     if MGRAM_KEY:
-        await section("MGram API",mg_recheck(bot,budget))
+        await section("MGram API", mg_recheck(bot, budget, owner_id=owner_id))
     await section("Каналы админа (в т.ч. каналы окна подписки)", admin_tasks())
     if FLYER_KEY:
         await section("Flyer", flyer())
@@ -2369,21 +2275,29 @@ async def mg_settle(bot, uid, rows):
     await try_pay_referrer(bot,uid)
 
 
-async def mg_recheck(bot, budget):
+async def mg_recheck(bot, budget, *, owner_id=None):
     if not MGRAM_KEY:
         return 0,"нет ключа"
     until = time.monotonic()+budget
-    users = await fetchall("SELECT user_id, MIN(mg_due) due FROM ext_tasks WHERE provider='mgram' "
-        "AND status='done' AND penalized=0 AND mg_payout IN ('verifying','none','paid') "
-        "AND day>=date('now','-9 days') AND mg_due<=? GROUP BY user_id ORDER BY due LIMIT 20",(int(time.time()),))
+    # По кнопке проверяем и недавно опрошенные записи MGram, сохраняя
+    # обычное расписание для остальных пользователей.
+    eligible = ("provider='mgram' AND status='done' AND penalized=0 "
+                "AND mg_payout IN ('verifying','none','paid') AND day>=date('now','-9 days')")
+    if owner_id is None:
+        eligible += " AND mg_due<=?"
+        args = (int(time.time()),)
+    else:
+        eligible += " AND (user_id=? OR user_id IN (SELECT id FROM users WHERE referrer_id=?))"
+        args = (owner_id, owner_id)
+    users = await fetchall(f"SELECT user_id, MIN(mg_due) due FROM ext_tasks WHERE {eligible} "
+                           "GROUP BY user_id ORDER BY due LIMIT 20", args)
     count=0
     for item in users:
         if time.monotonic() >= until:
             break
         uid=item["user_id"]
-        rows=await fetchall("SELECT * FROM ext_tasks WHERE user_id=? AND provider='mgram' AND status='done' "
-                "AND penalized=0 AND mg_payout IN ('verifying','none','paid') AND day>=date('now','-9 days') "
-                "AND mg_due<=? ORDER BY mg_due LIMIT 50",(uid,int(time.time())))
+        rows=await fetchall(f"SELECT * FROM ext_tasks WHERE user_id=? AND {eligible} "
+                            "ORDER BY mg_due LIMIT 50", (uid, *args))
         await mg_settle(bot,uid,rows)
         count+=len(rows)
     return count,"проверка начислений и возвратов"
@@ -2526,13 +2440,11 @@ EXTERNAL_GATE_MIN = 4  # После четырёх интеграций собс
 PROFILE_FALLBACK = 5
 
 
-async def profile_limit(tgu):
-    """Только открытые поля Telegram. В базе остаётся лишь число мест."""
-    if getattr(tgu,"is_premium",False):
-        return 5
+async def check_profile_bonus(uid):
+    """Сохраняем только результат проверки. Ошибка API не даёт льготу."""
+    if not BOT_TOKEN:
+        return None
     async def lookup(method, data):
-        if not BOT_TOKEN:
-            return None
         try:
             code,body=await asyncio.wait_for(ext_post(f"https://api.telegram.org/bot{BOT_TOKEN}/{method}",{},data),3)
             result=body.get("result")
@@ -2542,20 +2454,19 @@ async def profile_limit(tgu):
             logging.warning("Не удалось получить %s для выбора числа мест",method)
         return None
     chat,gifts=await asyncio.gather(
-        lookup("getChat",{"chat_id":tgu.id}),
-        lookup("getUserGifts",{"user_id":tgu.id,"exclude_unlimited":True,"exclude_limited_upgradable":True,
+        lookup("getChat",{"chat_id":uid}),
+        lookup("getUserGifts",{"user_id":uid,"exclude_unlimited":True,"exclude_limited_upgradable":True,
                               "exclude_limited_non_upgradable":True,"limit":1}))
     rating=(chat or {}).get("rating") or {}
-    if isinstance(rating,dict) and isinstance(rating.get("level"),int) and rating["level"]>=2:
-        return 5
-    if (chat or {}).get("unique_gift_colors"):
-        return 5
-    visible=(gifts or {}).get("gifts")
-    if isinstance(visible,list) and any(isinstance(item,dict) and item.get("type")=="unique" for item in visible):
-        return 5
-    if chat is None or not isinstance(visible,list):
-        return PROFILE_FALLBACK
-    return 7
+    visible = (gifts or {}).get("gifts")
+    high_level = isinstance(rating, dict) and isinstance(rating.get("level"), int) and rating["level"] >= 2
+    unique = isinstance(visible, list) and any(
+        isinstance(item, dict) and item.get("type") == "unique" for item in visible)
+    qualified = high_level or bool((chat or {}).get("unique_gift_colors")) or unique
+    if not qualified and (chat is None or not isinstance(visible, list)):
+        return None
+    await run("UPDATE users SET profile_bonus=? WHERE id=?", (int(qualified), uid))
+    return qualified
 
 
 async def gate_limit(uid: int, tgu=None) -> int:
@@ -2570,7 +2481,8 @@ async def gate_limit(uid: int, tgu=None) -> int:
         return target
     if tgu is None:
         return 5
-    target=await profile_limit(tgu)
+    qualified = getattr(tgu, "is_premium", False) or await check_profile_bonus(uid)
+    target = PROFILE_FALLBACK if qualified is None else (5 if qualified else 7)
     await run("UPDATE users SET gate_target=? WHERE id=?",(target,uid))
     return target
 
@@ -3013,12 +2925,10 @@ async def finish_gate(bot,uid,background=False,exhausted=False):
         short = False
     if short and (not exhausted or await gate_pending(uid)):
         return False
-    # При недоборе сохраняем признак исчерпания доступных спонсоров.
-    goal=a["tasks"]+2 if short else 0
     welcome = bool(background or a["own"] or a["ext"])
     cur,_=await db.batch([
-        ("UPDATE users SET gate_ok=1,gate_fail=0,gate_poll_at=0,gate_until=0,gate_welcome=?,gate_job_goal=?,ref_due=1 "
-         "WHERE id=? AND gate_ok=0",(int(welcome),goal,uid)),
+        ("UPDATE users SET gate_ok=1,gate_fail=0,gate_poll_at=0,gate_until=0,gate_welcome=?,gate_job_goal=0,ref_due=1 "
+         "WHERE id=? AND gate_ok=0",(int(welcome),uid)),
         ("DELETE FROM gate_items WHERE user_id=?",(uid,))])
     if cur.rowcount:
         await try_pay_referrer(bot,uid)
@@ -3149,6 +3059,33 @@ async def gate_check_one(src: str, row, uid: int, bot: Bot = None) -> str:
     return "gone" if st == "gone" else "wait"
 
 
+POLICY_URL = ("https://telegra.ph/Polzovatelskoe-soglashenie-i-Politika-konfidencialnosti-"
+              "bota-StarsFlowlyBot-12-31-2")
+POLICY_BUTTON = "✅ Принимаю и согласен"
+POLICY_TEXT = (
+    "Прежде чем начать пользоваться ботом, пожалуйста, внимательно ознакомьтесь "
+    f'с нашими правилами и <a href="{POLICY_URL}">Полит.конф</a>:\n\n'
+    f"Нажимая кнопку <b>«{POLICY_BUTTON}»</b>, вы подтверждаете, что полностью "
+    "прочитали документ, понимаете все условия начисления и вывода наград "
+    "(включая правила антифрода и гео-ограничения) и безоговорочно соглашаетесь с ними."
+)
+
+
+async def show_policy(target, u):
+    if target.chat.id != u["id"]:
+        return await target.answer("Чтобы принять правила, откройте бота в личных сообщениях.")
+    sent = await target.answer(POLICY_TEXT, disable_web_page_preview=True,
+                               reply_markup=kb([btn(POLICY_BUTTON, cb="gate:accept", style="success")]))
+    cur = await run("UPDATE users SET policy_prompt=? WHERE id=? AND gate_ok=1 AND policy_at IS NULL "
+                    "AND (policy_prompt IS NULL OR policy_prompt<?)", (sent.message_id, u["id"], sent.message_id))
+    old = u["policy_prompt"] if cur.rowcount else sent.message_id
+    if old:
+        try:
+            await target.bot.delete_message(chat_id=u["id"], message_id=old)
+        except TelegramAPIError:
+            logging.info("Не удалось удалить прежнее сообщение с правилами %s", old)
+
+
 async def enter_bot(target: Message, tgu):
     """Показываем нижнюю клавиатуру только при входе в меню."""
     u = await get_user(tgu.id)
@@ -3160,6 +3097,8 @@ async def enter_bot(target: Message, tgu):
         if a["own"] or a["ext"]:
             await target.answer(await subscription_thanks())
         await run("UPDATE users SET gate_welcome=0 WHERE id=?", (tgu.id,))
+    if not u["policy_at"] and not (ADMIN_SKIP_GATE and tgu.id in ADMIN_IDS):
+        return await show_policy(target, u)
     await target.answer("⭐", reply_markup=main_kb(tgu.id))
     await show_earnings(target, tgu, u)
 
@@ -3177,11 +3116,11 @@ async def show_earnings(target, tgu, u):
 
 
 class GateMiddleware(BaseMiddleware):
-    """Пока пользователь не прошёл окно подписки, всё, кроме /start, /e и /n, ведёт обратно на окно."""
+    """До открытия меню доступны проверка подписки, согласие, помощь и служебные команды."""
 
     async def __call__(self, handler, event, data):
         tg = data.get("event_from_user")
-        if not tg or tg.id in ADMIN_IDS:
+        if not tg or (tg.id in ADMIN_IDS and (ADMIN_SKIP_GATE or data.get("event_router") is admin)):
             return await handler(event, data)
         if isinstance(event, Message):
             cmd = ((event.text or "").split() or [""])[0].split("@")[0]
@@ -3191,18 +3130,14 @@ class GateMiddleware(BaseMiddleware):
                 return await handler(event, data)
         if isinstance(event, CallbackQuery) and (event.data or "").startswith(("gate:","help:","sup:")):
             return await handler(event, data)
-        row = await fetchone("SELECT gate_ok FROM users WHERE id=?", (tg.id,))
-        if row is None:
-            await get_or_create_user(tg)
-            row = {"gate_ok": 0}
-        if row["gate_ok"]:
+        row = await fetchone("SELECT gate_ok, policy_at FROM users WHERE id=?", (tg.id,))
+        if row and row["gate_ok"] and row["policy_at"]:
             return await handler(event, data)
         msg = event if isinstance(event, Message) else event.message
         if isinstance(event, CallbackQuery):
             await event.answer()
-        if msg is not None:
-            if not await gate_show(data["bot"], tg, msg.chat.id):
-                return await handler(event, data)  # спонсоров нет — пускаем
+        if isinstance(msg, Message) and not await gate_show(data["bot"], tg, msg.chat.id):
+            await enter_bot(msg, tg)
         return None
 
 
@@ -3235,9 +3170,7 @@ class Cast(StatesGroup):
 class UserAdm(StatesGroup):
     find = State()
     amount = State()
-    custom = State()      # индивидуальная награда за реферала
-    thr = State()         # индивидуальный порог спонсоров
-    gatec = State()       # индивидуальное число спонсоров в окне подписки
+
 
 
 class SetSt(StatesGroup):
@@ -3332,23 +3265,23 @@ async def cmd_reset(m: Message, state: FSMContext):
     if m.chat.type != "private" or not m.from_user:
         return
     if not await can_reset(m.from_user.id):
-        logging.info("flowly-42 reset denied uid=%s", m.from_user.id)
+        logging.info("flowly-45 reset denied uid=%s", m.from_user.id)
         return await m.answer("Нет доступа к /e. Попроси администратора выдать доступ этому аккаунту.")
     await state.clear()
     u, _ = await get_or_create_user(m.from_user)
     uid = u["id"]
     # gate_n (выбор числа спонсоров) и индивидуальные настройки при сбросе НЕ трогаем
     ops = [("UPDATE users SET balance=0, earned=0, withdrawn=0, referrer_id=NULL, ref_paid=0, "
-                     "ref_penalized=0, ref_paid_amount=0, cap_ok=0, cap_fail=0, score=NULL, score_info=NULL, ref_empty=0, gate_job_goal=0, op_read=0, gate_target=0, gate_poll_at=0, gate_until=0, gate_welcome=0, mg_shown=0, ref_recovered_cents=0, ref_due=0, ref_new_cents=0, ref_wait=0, gate_ok=0, young_told=0, fresh=1 WHERE id=?", (uid,))]
+                     "ref_penalized=0, ref_paid_amount=0, cap_ok=0, cap_fail=0, score=NULL, score_info=NULL, ref_empty=0, policy_at=NULL, policy_prompt=NULL, profile_bonus=NULL, gate_job_goal=0, op_read=0, gate_target=0, gate_poll_at=0, gate_until=0, gate_welcome=0, mg_shown=0, ref_recovered_cents=0, ref_due=0, ref_new_cents=0, ref_wait=0, gate_ok=0, young_told=0, fresh=1 WHERE id=?", (uid,))]
     ops.append(("DELETE FROM notices WHERE ref=? OR recipient=?",(uid,uid)))
     for table in ("user_tasks", "flyer_tasks", "tgrass_tasks", "ext_tasks", "promo_uses", "gate_items", "task_watch"):
         ops.append((f"DELETE FROM {table} WHERE user_id=?", (uid,)))
     try:
         await db.batch(ops)
     except sqlite3.Error:
-        logging.exception("flowly-42 reset failed uid=%s", uid)
+        logging.exception("flowly-45 reset failed uid=%s", uid)
         return await m.answer("Сброс не выполнен. Ошибка базы данных.")
-    logging.info("flowly-42 reset completed uid=%s", uid)
+    logging.info("flowly-45 reset completed uid=%s", uid)
     await m.answer("♻️ Аккаунт сброшен: заработок, задания и привязка к рефереру обнулены.\n"
                    "Теперь перейди по реферальной ссылке — и ты снова будешь считаться рефералом.")
 
@@ -3712,18 +3645,32 @@ async def auto_checks(bot,budget=4):
             logging.exception("Ошибка фоновой проверки окна %s",uid)
 
 
+@user.callback_query(F.data == "gate:accept")
+async def accept_policy(c: CallbackQuery, state: FSMContext):
+    uid = c.from_user.id
+    if not c.message or c.message.chat.id != uid:
+        return await c.answer()
+    cur = await run("UPDATE users SET policy_at=?, policy_prompt=NULL WHERE id=? AND gate_ok=1 "
+                    "AND policy_at IS NULL AND policy_prompt=?", (now(), uid, c.message.message_id))
+    if not cur.rowcount:
+        return await c.answer("Эта кнопка уже неактивна. Откройте /start.")
+    await c.answer()
+    await state.clear()
+    try:
+        await c.message.delete()
+    except TelegramAPIError:
+        logging.info("Не удалось удалить принятые правила %s", uid)
+    await enter_bot(c.message, c.from_user)
+
+
 @user.callback_query(F.data == "gate:check")
 async def gate_check(c: CallbackQuery):
     uid=c.from_user.id
-    u=await get_user(uid)
+    u, _ = await get_or_create_user(c.from_user)
     await c.answer()
-    if not u:
-        if not await gate_show(c.bot,c.from_user,c.message.chat.id):
-            await enter_bot(c.message,c.from_user)
-        return
     if u["gate_ok"]:
         await clear_gate_prompt(c.bot, uid, c.message)
-    if u["gate_ok"] and not u["gate_welcome"]:
+    if u["gate_ok"] and not u["gate_welcome"] and u["policy_at"]:
         if u["referrer_id"] and not u["ref_paid"] and not u["ref_penalized"]:
             await try_pay_referrer(c.bot,uid)
         return
@@ -3754,7 +3701,8 @@ async def gate_check(c: CallbackQuery):
 async def profile(m: Message, state: FSMContext):
     await state.clear()
     await get_or_create_user(m.from_user)
-    await m.answer(await profile_text(m.from_user.id))
+    await m.answer(await profile_text(m.from_user.id),
+                   reply_markup=kb([btn("📄 Полит.конф", url=POLICY_URL)]))
 
 
 @user.message(F.text == B_TOP)
@@ -3873,9 +3821,11 @@ async def wd_username(m: Message, state: FSMContext):
 
 
 def wd_admin_kb(wid: int) -> InlineKeyboardMarkup:
-    return kb([btn("📊 Проверить и показать расчёт в личке",cb=f"winfo:{wid}")],
-              [btn("Выплатил ✅", cb=f"wp:{wid}", style="success"),
-               btn("Отклонить без возврата", cb=f"wr:{wid}", style="danger")])
+    return kb([btn("🔄 Обновить", cb=f"wrefresh:{wid}", style="primary"),
+               btn("📊 Отчёт в личке", cb=f"winfo:{wid}")],
+              [btn("Выплатил ✅", cb=f"wp:{wid}", style="success")],
+              [btn("Отменить с вычетом штрафов", cb=f"wcancel:keep:{wid}", style="danger")],
+              [btn("Отменить и снять штрафы", cb=f"wcancel:waive:{wid}", style="danger")])
 
 
 # Все итоги группы относятся только к прямым приглашённым.
@@ -3932,21 +3882,20 @@ async def team_report(uid, admin_view=False, include_costs=True):
     lines.append(await mg_summary(uid,referrals=True))
     money = await fetchone(f"""
         SELECT COALESCE(SUM(CASE WHEN d.penalized=0 THEN d.net_units ELSE 0 END),0) net,
-               COALESCE(SUM(CASE WHEN d.provider='own_bot' THEN d.net_units ELSE 0 END),0) own_est,
                COALESCE(SUM(d.task_cents),0) jobs, COALESCE(SUM(d.recovered_cents),0) recovered
         FROM ({FINANCE_ROWS}) d JOIN users u ON u.id=d.user_id
         WHERE u.referrer_id=?""",(uid,))
     bonus = await fetchone("SELECT COALESCE(SUM(ref_new_cents),0) issued, "
                            "COALESCE(SUM(ref_recovered_cents),0) recovered FROM users WHERE referrer_id=?",(uid,))
     fines = await fetchone("SELECT COUNT(*) n,COALESCE(SUM(amount),0) amount FROM penalty_log "
-                           "WHERE user_id=? AND reason='ref'",(uid,))
+                           "WHERE user_id=? AND reason='ref' AND waived_wid IS NULL",(uid,))
     cost,_=await pricing()
     recovered=money["recovered"]+bonus["recovered"]
     grants=500*(await fetchone("SELECT COUNT(*) n FROM tickets WHERE status='approved' AND owner=?",(uid,)))["n"]
     owed=money["jobs"]+bonus["issued"]+grants-recovered
     margin=money["net"]-cost*owed
     lines += ["\n<b>Оценка по учтённым действиям рефералов</b>",
-              f"Оценка после комиссий: {money['net']/10000:.2f} ₽ · из них свои боты ≈{money['own_est']/10000:.2f} ₽",
+              f"Оценка после комиссий: {money['net']/10000:.2f} ₽",
               f"Компенсации: {fmt(grants/100)} ⭐",
               f"Начислено за задания: {fmt(money['jobs']/100)} ⭐ · бонусы: {fmt(bonus['issued']/100)} ⭐",
               f"Штрафы пригласившего за рефералов: {fines['n']} на {fmt(fines['amount'])} ⭐",
@@ -3956,13 +3905,52 @@ async def team_report(uid, admin_view=False, include_costs=True):
     return "\n".join(lines)
 
 
-async def penalty_summary(uid):
-    r = await fetchone("SELECT COUNT(*) n,COALESCE(SUM(amount),0) amount,COALESCE(SUM(refund),0) refund "
-                       "FROM penalty_log WHERE user_id=?", (uid,))
-    w = await fetchone("SELECT COUNT(*) n,COALESCE(SUM(amount),0) held FROM withdrawals "
-                       "WHERE user_id=? AND status='pending'",(uid,))
-    return (f"Ожидают вывода: {w['n']} · в резерве {fmt(w['held'])} ⭐\n"
-            f"Штрафы в журнале: {r['n']} · списано {fmt(r['amount'])} ⭐ · возвраты заявок {fmt(r['refund'])} ⭐")
+def penalty_start(conn, w):
+    if w["penalty_start"] is not None:
+        return w["penalty_start"]
+    return conn.execute("SELECT COALESCE(MAX(id),0) FROM penalty_log WHERE created_at<? OR ? IS NULL",
+                        (w["created_at"], w["created_at"])).fetchone()[0]
+
+
+def withdrawal_stats(conn, w):
+    """Границы по ID разделяют события даже в одну секунду. Старые заявки имеют только дату."""
+    return conn.execute("""
+        SELECT COUNT(DISTINCT CASE WHEN reason='ref' OR inviter_id=:uid AND reason='gate'
+                                   THEN source_uid END) lost,
+               COUNT(CASE WHEN user_id=:uid AND reason!='ref' THEN 1 END) personal,
+               COUNT(CASE WHEN user_id=:uid THEN 1 END) fines,
+               COALESCE(SUM(CASE WHEN user_id=:uid THEN amount END),0) gross,
+               COALESCE(SUM(CASE WHEN user_id=:uid AND waived_wid IS NULL THEN amount END),0) active,
+               COUNT(CASE WHEN user_id=:uid AND waived_wid IS NULL THEN 1 END) active_count,
+               COALESCE(MAX(id),0) last_id
+        FROM penalty_log
+        WHERE (user_id=:uid OR (inviter_id=:uid AND reason='gate'))
+          AND id>:start
+          AND (:end IS NULL OR id<=:end)
+        """, dict(uid=w["user_id"], start=penalty_start(conn, w), end=w["penalty_end"])).fetchone()
+
+
+def withdrawal_summary(w, u):
+    if w["status"] != "pending" and w["penalty_end"] is None:
+        return ""
+    s = withdrawal_stats(db._need(), w)
+    lines = [f"🕒 Подана {w['created_at']} · {fmt(w['amount'])} ⭐"]
+    if w["closed_at"]:
+        lines.append(f"Решение принято {w['closed_at']}")
+    elif w["created_at"]:
+        due = datetime.fromisoformat(w["created_at"]) + timedelta(hours=24)
+        lines.append(f"Срок обработки до {due:%Y-%m-%d %H:%M} (24 ч)")
+    lines += ["<b>С момента подачи заявки</b>",
+              f"Отписались от спонсоров: {s['lost']} реф. · своих отписок: {s['personal']}",
+              f"Штрафы заявителя: {s['fines']} на {fmt(s['gross'])} ⭐"]
+    if w["status"] == "pending":
+        lines += [f"Из них в силе: {fmt(s['active'])} ⭐ · уже учтены в балансе",
+                  f"Баланс сейчас: {fmt(u['balance'])} ⭐",
+                  f"После отмены с вычетом: {fmt(u['balance']+w['amount'])} ⭐",
+                  f"После отмены со снятием штрафов: {fmt(u['balance']+w['amount']+s['active'])} ⭐"]
+    elif w["status"] == "refunded":
+        lines.append(f"Возвращено за заявку: {fmt(w['amount'])} ⭐ · снято штрафов: {fmt(w['waived_amount'])} ⭐")
+    return "\n".join(lines)
 
 
 REMINDER_SECONDS = 5 * 3600
@@ -4041,7 +4029,7 @@ async def wd_admin_text(w, status: str = "", private=False) -> str:
     u = await get_user(w["user_id"])
     uname = f"@{u['username']}" if u["username"] else "—"
     if not status:
-        status = {"cancelled":"⛔️ Автоотмена из-за штрафа. Не выплачивать.",
+        status = {"refunded": "↩️ Отменена с возвратом. Не выплачивать.", "cancelled":"⛔️ Автоотмена из-за штрафа. Не выплачивать.",
                   "paid":"✅ Выплачено","rejected":"❌ Отклонена вручную"}.get(w["status"],"⏳ Ожидает решения")
     if w["status"]=="cancelled" and w["penalty_id"]:
         journal = await fetchone("SELECT * FROM penalty_log WHERE id=?",(w["penalty_id"],))
@@ -4052,7 +4040,7 @@ async def wd_admin_text(w, status: str = "", private=False) -> str:
     text = (f"📥 <b>Заявка на вывод #{w['id']}</b> · {esc(w['gift'])}\n"
             f"<b>{status}</b>\nПользователь: {esc(u['full_name'])} ({esc(uname)})\n"
             f"ID: <code>{u['id']}</code> · получатель: {esc(w['recipient'])}\n"
-            f"{await penalty_summary(u['id'])}\n\n{await team_report(u['id'],True,private)}")
+            f"{withdrawal_summary(w, u)}\n\n{await team_report(u['id'],True,private)}")
     return text
 
 
@@ -4068,7 +4056,8 @@ async def wd_yes(c: CallbackQuery, state: FSMContext):
     reserved,cur = await db.batch([
         ("UPDATE users SET balance=ROUND(balance-?,8) WHERE id=? AND ROUND(balance,8)>=?",
          (amt,c.from_user.id,amt)),
-        ("INSERT INTO withdrawals(user_id,recipient,amount,gift,created_at) SELECT ?,?,?,?,? WHERE changes()=1",
+        ("INSERT INTO withdrawals(user_id,recipient,amount,gift,created_at,penalty_start) "
+         "SELECT ?,?,?,?,?,(SELECT COALESCE(MAX(id),0) FROM penalty_log) WHERE changes()=1",
          (c.from_user.id,recipient,amt,gift_label(idx),now()))])
     if not reserved.rowcount:
         await state.clear()
@@ -4164,10 +4153,10 @@ async def ticket_view(tid,staff=False):
                   f"ID реферала: <code>{t['ref_id']}</code>"]
         if ref:
             a = await activity(ref["id"])
-            rev = await revenue(ref["id"])
+            net = await gate_revenue(ref["id"])
             lines.append(f"При входе: {a['ext']} от интеграций, {a['own']} своих · заданий {a['tasks']}\n"
                          f"Бонус сейчас: {fmt(ref['ref_paid_amount'] or 0)} ⭐ · отписка: {'да' if ref['ref_penalized'] else 'нет'}\n"
-                         f"Расчётная выручка: {rev['net']/10000:.2f} ₽.")
+                         f"Подписки после комиссии: {net/10000:.4f} ₽.")
         lines.append(await team_report(t["owner"],True))
         lines.append(f"Ручная компенсация стоит {5*cost/100:.2f} ₽ и может привести к убытку.")
     lines.append("<b>Переписка · последние сообщения</b>")
@@ -4378,7 +4367,7 @@ async def support_click(c: CallbackQuery, state: FSMContext):
             order = await fetchone("SELECT id,status FROM withdrawals WHERE user_id=? ORDER BY id DESC LIMIT 1", (uid,))
             if order:
                 statuses = {"pending": "на рассмотрении", "paid": "выполнена",
-                            "rejected": "отклонена", "cancelled": "отменена"}
+                            "rejected": "отклонена", "cancelled": "отменена", "refunded": "отменена с возвратом"}
                 status = statuses.get(order["status"], "уточняется")
                 await c.message.answer(f"Заявка на вывод #{order['id']} — {status}.")
         return await support_answer(c.message, f"{SUP_PEN} <b>Опишите вопрос</b>\n\n"
@@ -4622,7 +4611,6 @@ async def book_data(group):
                 SUM(CASE WHEN f.penalized=0 AND f.provider='mgram' THEN f.net_units ELSE 0 END) mg,
                 SUM(CASE WHEN f.penalized=0 AND f.provider='tgrass' THEN f.net_units ELSE 0 END) tg,
                 SUM(CASE WHEN f.penalized=0 AND f.provider='piarflow' THEN f.net_units ELSE 0 END) pf,
-                SUM(CASE WHEN f.provider='own_bot' THEN f.net_units ELSE 0 END) own,
                 SUM(f.task_cents) tasks, SUM(f.recovered_cents) recovered
             FROM ({FINANCE_ROWS}) f JOIN cohort c ON c.id=f.user_id GROUP BY f.user_id
         ), cases AS (
@@ -4631,7 +4619,7 @@ async def book_data(group):
             SELECT c.id, COALESCE(NULLIF(c.gate_target,0),5) required_count, (c.id IN (SELECT user_id FROM gaps WHERE user_id IS NOT NULL)
                           OR (c.ref_paid=1 AND COALESCE(c.ref_new_cents,0)=0)) incomplete,
                 COALESCE(a.gates,0) gates, COALESCE(a.jobs,0) jobs, COALESCE(a.lost,0) lost,
-                COALESCE(f.mg,0) mg,COALESCE(f.tg,0) tg,COALESCE(f.pf,0) pf,COALESCE(f.own,0) own,
+                COALESCE(f.mg,0) mg,COALESCE(f.tg,0) tg,COALESCE(f.pf,0) pf,
                 COALESCE(f.tasks,0) tasks,COALESCE(t.compensation,0) grants,
                 COALESCE(f.recovered,0)+COALESCE(c.ref_recovered_cents,0) recovered,
                 CASE WHEN c.ref_new_cents>0 THEN c.ref_new_cents
@@ -4641,11 +4629,11 @@ async def book_data(group):
             LEFT JOIN cases t ON t.ref_id=c.id
         )
         SELECT COUNT(*) n, SUM(gates>=required_count) ready,SUM(gates) gates,SUM(jobs) jobs,SUM(lost) lost,
-            SUM(mg) mg,SUM(tg) tg,SUM(pf) pf,SUM(own) own,SUM(tasks) tasks,SUM(grants) grants,
+            SUM(mg) mg,SUM(tg) tg,SUM(pf) pf,SUM(tasks) tasks,SUM(grants) grants,
             SUM(recovered) recovered,SUM(bonus) bonus,SUM(bonus>0) credited,SUM(waiting) waiting,
             SUM(bonus=100) b1,SUM(bonus=150) b15,SUM(bonus=300) b3,
             SUM(incomplete) partial,
-            SUM(incomplete=0 AND mg+tg+pf+own < ?*(tasks+grants+bonus-recovered)) negative,
+            SUM(incomplete=0 AND mg+tg+pf < ?*(tasks+grants+bonus-recovered)) negative,
             (SELECT COALESCE(SUM(e.mg_earned),0)*100 FROM ext_tasks e JOIN cohort c ON c.id=e.user_id
               WHERE e.provider='mgram' AND e.status='done' AND e.mg_payout='paid' AND e.penalized=0) gross_mg,
             (SELECT COUNT(*) FROM ext_tasks e JOIN cohort c ON c.id=e.user_id
@@ -4658,7 +4646,7 @@ async def book_data(group):
     r["gross"]=max(r["mg"],r["gross_mg"])+r["tg"]*100//80+r["pf"]*100//80
     r["issued"]=r["bonus"]+r["tasks"]+r["grants"]
     r["expense"]=cost*(r["issued"]-r["recovered"])
-    r["result"]=r["net"]+r["own"]-r["expense"]
+    r["result"]=r["net"]-r["expense"]
     return r
 
 
@@ -4675,14 +4663,12 @@ async def book_view(group):
            f"До комиссий ≈ {rub(d['gross'])} · комиссии ≈ {rub(d['gross']-d['net'])}",
            f"MGram {rub(d['mg'])} · TGrass {rub(d['tg'])} · PiarFlow {rub(d['pf'])}",
            f"После комиссий <b>{rub(d['net'])}</b> · на проверке MGram {d['holds']}",
-           f"Прогноз по своим ботам отдельно +{rub(d['own'])}",
            "",f"<b>Начисления по цене {rub(100*cost)} за 1 ⭐</b>",
            f"Пригласившим · {stars('bonus')}",f"За задания · {stars('tasks')}",
            f"По тикетам · {stars('grants')}",f"Всего · {stars('issued')}",
            f"Возвращено за отписки · {stars('recovered')}",
            f"Стоимость оставшихся начислений <b>{rub(d['expense'])}</b>","",
-           f"Без своих ботов <b>{rub(d['net']-d['expense'])}</b>",
-           f"С прогнозом по своим <b>{rub(d['result'])}</b>"]
+           f"Прибыль по интеграциям <b>{rub(d['result'])}</b>"]
     if n:
         lines += [f"На 1 реферала ≈ {rub(round(d['result']/n))} · убыточных по полным данным {d['negative']} из {n-d['partial']}"]
         if d["partial"]:
@@ -4703,7 +4689,7 @@ async def cash_view():
     rows=await fetchall("SELECT status,COUNT(*) n,SUM(amount) total FROM withdrawals GROUP BY status")
     w={r["status"]:r for r in rows}
     lines=["💸 <b>Выводы по всему боту за всё время</b>","Все пользователи, включая тех, кто пришёл без приглашения.",""]
-    for k,title in [("paid","Отмечено выплаченными"),("pending","В резерве"),("cancelled","Автоотмена"),("rejected","Отклонено")]:
+    for k,title in [("paid","Отмечено выплаченными"),("pending","В резерве"),("cancelled","Автоотмена"),("refunded","Отменено с возвратом"),("rejected","Отклонено")]:
         r=w.get(k,{"n":0,"total":0})
         lines.append(f"{title} · {r['n']} шт. · {fmt(r['total'])} ⭐ ≈ {rub(cents(r['total'])*cost)}")
     balance=(await fetchone("SELECT COALESCE(SUM(MAX(0,balance)),0) amount FROM users"))["amount"]
@@ -4762,9 +4748,7 @@ async def simple_economy(group):
     if d["recovered"]:
         lines.append(f"Возвращено за отписки   {payout('recovered')}")
     lines += [f"<b>Расход на звёзды   {rub(d['expense'])}</b>","",
-              f"<b>Прибыль по интеграциям   {rub(d['net']-d['expense'])}</b>",
-              f"Прогноз от своих ботов   +{rub(d['own'])}",
-              f"<b>С прогнозом   {rub(d['result'])}</b>"]
+              f"<b>Прибыль по интеграциям   {rub(d['result'])}</b>"]
     if d["holds"]:
         lines.append(f"MGram ещё не подтвердил оплату {d['holds']} действий.")
     if d["partial"]:
@@ -4812,7 +4796,7 @@ async def rates_panel(c: CallbackQuery, state: FSMContext):
                                   WHERE a.own_check=1 AND a.status='done' AND a.from_gate=1
                                   GROUP BY user_id)""")
     lines = ["📊 <b>Экономика с момента обновления</b>",
-             f"Цена выплаты 1 ⭐: {cost/100:.2f} ₽" if cost else "⚠️ Введи полную стоимость выплаты 1 ⭐. Пока начисления приостановлены.",
+             f"Цена выплаты 1 ⭐: {cost/100:.2f} ₽" if cost else "⚠️ Введи полную стоимость выплаты 1 ⭐.",
              "Тариф после комиссии · выполнено / отменено · оценка выручки"]
     for p, (name, pct) in PARTNERS.items():
         row = summary.get(p)
@@ -4824,9 +4808,9 @@ async def rates_panel(c: CallbackQuery, state: FSMContext):
         lines.append(f"{name} · {rates[p]/10000:g} ₽ · {n}/{lost} · {rub:.2f} ₽ · задание {actual:g} ⭐")
     lines += [f"\nОценка после комиссий: {net/10000:.2f} ₽",
               f"Задания: {fmt(tasks/100)} ⭐ · бонусы: {fmt(refs/100)} ⭐",
-              f"Ждут активности: {stats['waiting'] or 0}"]
+              f"Ожидают оплаты MGram: {stats['waiting'] or 0}"]
     recovered = (stats["recovered"] or 0)+sum(r["recovered"] or 0 for r in totals)
-    journal = await fetchone("SELECT COUNT(*) n,COALESCE(SUM(amount),0) fees,COALESCE(SUM(refund),0) refunds FROM penalty_log")
+    journal = await fetchone("SELECT COUNT(*) n,COALESCE(SUM(amount),0) fees,COALESCE(SUM(refund),0) refunds FROM penalty_log WHERE waived_wid IS NULL")
     cancelled = await fetchone("SELECT COUNT(*) n FROM withdrawals WHERE status='cancelled' AND penalty_id IS NOT NULL")
     lines += [f"Штрафов в журнале: {journal['n']} на {fmt(journal['fees'])} ⭐",
               f"Автоотмен: {cancelled['n']} · возвращено из резерва {fmt(journal['refunds'])} ⭐",
@@ -4839,13 +4823,12 @@ async def rates_panel(c: CallbackQuery, state: FSMContext):
         lines.append(f"<b>Расчётный остаток: {(net-outlay)/10000:+.2f} ₽</b>")
     lines += [f"\nСвои боты: {own['launches']} проверок доступа у {own['people']} чел. "
               f"По 5 разных ботов: {own['sets']} чел.",
-              f"Включено по 0,29 ₽: ≈{summary.get('own_bot',{'net':0})['net']/10000:.2f} ₽. Оплата запуска не подтверждена."]
-    lines += ["\nБонусы: 1 / 1,5 / 3 ⭐. Резерв 0,50 ₽, при 7 своих ботах 0,45 ₽. За отдельное задание 0,25 ⭐. Тарифы вводи до комиссий.",
+              "Свои спонсоры дают 0 ₽."]
+    lines += ["\n" + BONUS_RULE, "За отдельное задание 0,25 ⭐. Тарифы вводи до комиссий.",
               "Это оценка по подтверждениям, без сверки с фактическими поступлениями. "
               "Штрафы не прибавляются к доходу. Промокоды, ручные начисления, прочие сервисы и расходы не учтены."]
     lines.append(await mg_summary())
-    rows = [[btn("💰 Цена 1 ⭐ в ₽", cb="a:set:star_cost", style="primary")],
-            [btn(f"🎯 Базовый порог {(await revenue_target())/10000:.2f} ₽",cb="a:set:ref_rub")]]
+    rows = [[btn("💰 Цена 1 ⭐ в ₽", cb="a:set:star_cost", style="primary")]]
     rows.extend([[btn(f"{name} · тариф {rates[p]/pct/100:g} ₽ · комиссия {100-pct}%",
                       cb=f"a:set:rate_{p}")] for p,(name,pct) in PARTNERS.items() if p!="mgram"])
     rows += [[btn("⚙️ Настройки", cb="a:set")], A_BACK]
@@ -5022,6 +5005,7 @@ async def a_stats(c: CallbackQuery, state: FSMContext):
     bal = await one("SELECT SUM(balance) FROM users")
     wd_p = await one("SELECT COUNT(*) FROM withdrawals WHERE status='pending'")
     wd_ok = await one("SELECT COUNT(*) FROM withdrawals WHERE status='paid'")
+    wd_returns = await one("SELECT COUNT(*) FROM withdrawals WHERE status='refunded'")
     wd_auto = await one("SELECT COUNT(*) FROM withdrawals WHERE status='cancelled'")
     wd_no = await one("SELECT COUNT(*) FROM withdrawals WHERE status='rejected'")
     wd_sum = await one("SELECT SUM(amount) FROM withdrawals WHERE status='paid'")
@@ -5051,7 +5035,7 @@ async def a_stats(c: CallbackQuery, state: FSMContext):
         f"✅ Выполнено заданий: <b>{done}</b> (сегодня {done_today}), из них Flyer: {fl}, Flowly: {fw}, TGrass: {tg}\n"
         f"🎟 Промокодов: <b>{promos}</b>\n\n"
         f"💰 Сумма балансов: <b>{fmt(bal)}</b> ⭐\n"
-        f"📥 Заявки: ожидают <b>{wd_p}</b> · выплачено <b>{wd_ok}</b> · вручную отклонено <b>{wd_no}</b> · автоотмена <b>{wd_auto}</b>\n"
+        f"📥 Заявки: ожидают <b>{wd_p}</b> · выплачено <b>{wd_ok}</b> · возвратов <b>{wd_returns}</b> · отклонено <b>{wd_no}</b> · автоотмена <b>{wd_auto}</b>\n"
         f"🎁 Выплачено всего: <b>{fmt(wd_sum)}</b> ⭐"
     )
     rows = [[btn("🔄 Обновить", cb="a:stats", style="success")],
@@ -5325,8 +5309,8 @@ async def wd_info(c: CallbackQuery):
     if not w:
         return await c.answer("Заявка не найдена",show_alert=True)
     try:
-        await c.bot.send_message(c.from_user.id,await wd_admin_text(w,private=True),
-                                 reply_markup=kb([btn("👥 По каждому рефералу",cb=f"a:uref:{w['user_id']}:0")]))
+        markup = withdrawal_controls(w, private=True)
+        await c.bot.send_message(c.from_user.id,await wd_admin_text(w,private=True), reply_markup=markup)
     except Exception:
         return await c.answer("Не удалось отправить отчёт. Открой личный чат с ботом.",show_alert=True)
     await c.answer("Отчёт отправлен в личный чат")
@@ -5337,31 +5321,49 @@ async def a_wd(c: CallbackQuery, state: FSMContext):
     rows = await fetchall("SELECT * FROM withdrawals WHERE status='pending' ORDER BY id DESC LIMIT 20")
     btns = [[btn(f"#{w['id']} · {w['recipient']} · {w['gift']}", cb=f"a:wdv:{w['id']}")] for w in rows]
     text = f"📥 <b>Заявки на вывод</b>\n\nОжидают: {active} · показано: {len(rows)}" if rows else "📥 <b>Заявки на вывод</b>\n\nНет заявок в ожидании 🎉"
-    btns.append([btn("Автоотмены за штрафы",cb="a:cancelled")])
+    btns.append([btn("История отмен",cb="a:cancelled")])
     await edit(c, text, kb(*btns, A_BACK))
     await c.answer()
 
 
 @admin.callback_query(F.data == "a:cancelled")
 async def wd_cancelled_list(c: CallbackQuery):
-    rows = await fetchall("SELECT w.*,l.created_at cancelled_at FROM withdrawals w LEFT JOIN penalty_log l "
-                          "ON w.penalty_id=l.id WHERE w.status='cancelled' ORDER BY l.id DESC,w.id DESC LIMIT 20")
+    rows = await fetchall("SELECT w.*,COALESCE(w.closed_at,l.created_at) cancelled_at FROM withdrawals w LEFT JOIN penalty_log l "
+                          "ON w.penalty_id=l.id WHERE w.status IN ('cancelled','refunded') ORDER BY cancelled_at DESC,w.id DESC LIMIT 20")
     buttons=[[btn(f"#{r['id']} · {r['recipient']} · {fmt(r['amount'])} ⭐ · {(r['cancelled_at'] or '')[:16]}",
                   cb=f"a:wdv:{r['id']}")] for r in rows]
-    await edit(c,"Последние автоотмены" if rows else "Автоотмен пока нет.",
+    await edit(c,"Последние отмены" if rows else "Отмен пока нет.",
                kb(*buttons,[btn("◀️ К заявкам",cb="a:wd")]))
     await c.answer()
 
 
-@admin.callback_query(F.data.startswith("a:wdv:"))
+def withdrawal_controls(w, private):
+    rows = wd_admin_kb(w["id"]).inline_keyboard if w["status"]=="pending" else []
+    if private:
+        rows = [*rows, [btn("👥 По каждому рефералу", cb=f"a:uref:{w['user_id']}:0")],
+                [btn("◀️ К заявкам",cb="a:wd",style="primary")]]
+    return kb(*rows) if rows else None
+
+
+@admin.callback_query(F.data.startswith(("a:wdv:", "wrefresh:", "wr:")))
 async def a_wd_view(c: CallbackQuery):
-    w = await fetchone("SELECT * FROM withdrawals WHERE id=?", (int(c.data.split(":")[2]),))
+    wid = int(c.data.split(":")[-1])
+    w = await fetchone("SELECT * FROM withdrawals WHERE id=?", (wid,))
     if not w:
         return await c.answer("Не найдена")
-    markup = wd_admin_kb(w["id"]).inline_keyboard if w["status"]=="pending" else []
-    await edit(c, await wd_admin_text(w,private=c.message.chat.type=="private"),
-               kb(*markup,[btn("◀️ К заявкам",cb="a:wd",style="primary")]))
-    await c.answer()
+    note = ""
+    if c.data.startswith("wrefresh:") and w["status"] == "pending":
+        await c.answer("Проверяю подписки…")
+        try:
+            await asyncio.wait_for(check_unsubs(c.bot, budget=2, owner_id=w["user_id"]), timeout=12)
+            note = f"\n\n🔄 {now()} · показаны подтверждённые отписки. Проверка идёт партиями."
+        except asyncio.TimeoutError:
+            note = "\n\n⏳ Проверена часть подписок. Нажмите «Обновить» ещё раз."
+        w = await fetchone("SELECT * FROM withdrawals WHERE id=?", (wid,))
+    else:
+        await c.answer()
+    private = c.message.chat.type == "private"
+    await edit(c, await wd_admin_text(w, private=private) + note, withdrawal_controls(w, private))
 
 
 @admin.callback_query(F.data.startswith("wp:"))
@@ -5374,11 +5376,14 @@ async def wd_paid(c: CallbackQuery):
     receipt=(f"📥 <b>Заявка на вывод #{w['id']}</b>\nПолучатель: {esc(w['recipient'])}\n"
              f"Количество: {esc(w['gift'])}\n\nСтатус: ✅ Выплата одобрена")
     cur,_,notice = await db.batch([
-        ("UPDATE withdrawals SET status='paid' WHERE id=? AND status='pending'",(w["id"],)),
+        ("UPDATE withdrawals SET status='paid',closed_at=?,closed_by=?,"
+         "penalty_end=(SELECT COALESCE(MAX(id),0) FROM penalty_log) WHERE id=? AND status='pending'",
+         (now(),c.from_user.id,w["id"])),
         ("UPDATE users SET withdrawn=withdrawn+? WHERE id=? AND changes()=1",(w["amount"],w["user_id"])),
         ("INSERT INTO notices(recipient,body) SELECT ?,? WHERE changes()=1",(w["user_id"],receipt))])
     if not cur.rowcount:
         return await c.answer("Заявка уже обработана", show_alert=True)
+    w = await fetchone("SELECT * FROM withdrawals WHERE id=?", (w["id"],))
     text=await wd_admin_text(w,"✅ Выплата отмечена как выполненная.")
     await edit(c,text)
     await remove_withdrawal_posts(c.bot,w["id"],text,True)
@@ -5395,30 +5400,96 @@ async def wd_paid(c: CallbackQuery):
             logging.warning("channel post failed: %s", ex)
 
 
-@admin.callback_query(F.data.startswith("wr:"))
-async def wd_reject(c: CallbackQuery):
-    w = await fetchone("SELECT * FROM withdrawals WHERE id=?", (int(c.data[3:]),))
-    if w and w["status"]=="cancelled":
-        return await c.answer("Автоотмена из-за штрафа. Не выплачивать!",show_alert=True)
-    if not w or w["status"] != "pending":
+def undo_recovery(conn, fee):
+    """Факт отписки остаётся. Убираем только возмещение в финансовом отчёте."""
+    if not fee["recovered"]:
+        return
+    if fee["reason"] == "ref":
+        conn.execute("UPDATE users SET ref_recovered_cents=0 WHERE id=? AND referrer_id=?",
+                     (fee["source_uid"], fee["user_id"]))
+    elif fee["source_table"] in ("user_tasks", "ext_tasks", "tgrass_tasks", "flyer_tasks"):
+        table = fee["source_table"]
+        key = "task_id" if table == "user_tasks" else "id"
+        conn.execute(f"UPDATE {table} SET recovered_cents=0 WHERE user_id=? AND {key}=? AND penalized=1",
+                     (fee["user_id"], fee["source_key"]))
+
+
+def refund_withdrawal(wid, admin_id, mode, last_id, active_count):
+    """Одна транзакция для закрытия, снятия штрафов, возврата и квитанции."""
+    if admin_id not in ADMIN_IDS or mode not in ("keep", "waive"):
+        return None
+    conn = db._need()
+    with conn:
+        conn.execute("BEGIN IMMEDIATE")
+        w = conn.execute("SELECT * FROM withdrawals WHERE id=? AND status='pending'", (wid,)).fetchone()
+        if not w:
+            return None
+        stats = withdrawal_stats(conn, w)
+        if (stats["last_id"], stats["active_count"]) != (last_id, active_count):
+            return None
+        uid = w["user_id"]
+        end = conn.execute("SELECT COALESCE(MAX(id),0) FROM penalty_log").fetchone()[0]
+        waived = restored = 0
+        if mode == "waive":
+            # Пересекающиеся заявки не могут вернуть один и тот же штраф дважды.
+            fees = conn.execute("SELECT * FROM penalty_log WHERE user_id=? AND id>? AND id<=? "
+                                "AND waived_wid IS NULL", (uid, penalty_start(conn, w), end)).fetchall()
+            for fee in fees:
+                conn.execute("UPDATE penalty_log SET waived_wid=? WHERE id=?", (wid, fee["id"]))
+                undo_recovery(conn, fee)
+                waived += fee["amount"]
+                if fee["reason"] == "ref":
+                    restored += fee["amount"]
+        conn.execute("UPDATE withdrawals SET status='refunded',closed_by=?,closed_at=?,penalty_end=?,waived_amount=? "
+                     "WHERE id=? AND status='pending'", (admin_id, now(), end, round(waived,8), wid))
+        # Штрафы уже вычтены при отписке, резерв возвращаем целиком в обоих режимах.
+        changed = conn.execute("UPDATE users SET balance=ROUND(balance+?,8), earned=ROUND(earned+?,8) WHERE id=?",
+                               (w["amount"]+waived, restored, uid))
+        if not changed.rowcount:
+            raise RuntimeError("Не найден владелец заявки")
+        balance = conn.execute("SELECT balance FROM users WHERE id=?", (uid,)).fetchone()[0]
+        detail = (f"Снято штрафов: +{fmt(waived)} ⭐" if mode == "waive"
+                  else f"Ранее списанные штрафы остаются: {fmt(stats['active'])} ⭐")
+        text = (f"↩️ Заявка на вывод #{wid} отменена.\nВозвращено из резерва: +{fmt(w['amount'])} ⭐\n"
+                f"{detail}\nБаланс: <b>{fmt(balance)} ⭐</b>")
+        return conn.execute("INSERT INTO notices(recipient,body) VALUES(?,?)", (uid, text)).lastrowid
+
+
+@admin.callback_query(F.data.startswith("wcancel:"))
+async def wd_cancel_preview(c: CallbackQuery):
+    _, mode, raw_id = c.data.split(":")
+    wid = int(raw_id)
+    w = await fetchone("SELECT * FROM withdrawals WHERE id=? AND status='pending'", (wid,))
+    if not w or mode not in ("keep", "waive"):
         return await c.answer("Заявка уже обработана", show_alert=True)
-    cur = await db.execute("UPDATE withdrawals SET status='rejected' WHERE id=? AND status='pending'", (w["id"],))
-    if not cur.rowcount:
-        return await c.answer("Заявка уже обработана", show_alert=True)
-    await db.commit()
-    text=await wd_admin_text(w,"❌ Заявка отклонена вручную без возврата.")
-    await edit(c,text)
-    await remove_withdrawal_posts(c.bot,w["id"],text,True)
-    await update_post(c.bot,w["id"],text,skip=(c.message.chat.id,c.message.message_id))
-    await c.answer("Отклонено ❌")
-    try:
-        await c.bot.send_message(
-            w["user_id"],
-            f"📥 <b>Заявка на вывод #{w['id']}</b>\nПолучатель: {esc(w['recipient'])}\n"
-            f"Количество: {esc(w['gift'])}\n\nВаша заявка отклонена ❌\n"
-            f"Списано: {fmt(w['amount'])} {STAR}. Звёзды на баланс не возвращаются.")
-    except Exception:
-        pass
+    stats = withdrawal_stats(db._need(), w)
+    u = await get_user(w["user_id"])
+    waive = mode == "waive"
+    action = "Снять штрафы" if waive else "Оставить штрафы"
+    balance = u["balance"] + w["amount"] + (stats["active"] if waive else 0)
+    text = (f"<b>Отменить вывод #{wid}?</b>\nПользователь: <code>{u['id']}</code>\n"
+            f"Возврат из резерва: {fmt(w['amount'])} ⭐\n{action}: {fmt(stats['active'])} ⭐\n"
+            f"Итоговый баланс: <b>{fmt(balance)} ⭐</b>")
+    token = f"wconfirm:{mode}:{wid}:{stats['last_id']}:{stats['active_count']}"
+    await edit(c, text, kb([btn("Подтвердить отмену", cb=token, style="danger")],
+                           [btn("◀️ К заявке", cb=f"a:wdv:{wid}")]))
+    await c.answer()
+
+
+@admin.callback_query(F.data.startswith("wconfirm:"))
+async def wd_cancel_confirm(c: CallbackQuery):
+    _, mode, raw_id, last_id, count = c.data.split(":")
+    wid = int(raw_id)
+    notice = refund_withdrawal(wid, c.from_user.id, mode, int(last_id), int(count))
+    if notice is None:
+        return await c.answer("Заявка или штрафы изменились. Откройте расчёт заново.", show_alert=True)
+    await c.answer("Заявка отменена")
+    w = await fetchone("SELECT * FROM withdrawals WHERE id=?", (wid,))
+    text = await wd_admin_text(w)
+    await edit(c, text)
+    await remove_withdrawal_posts(c.bot, wid, text, True)
+    await update_post(c.bot, wid, text, skip=(c.message.chat.id, c.message.message_id))
+    await deliver_notice(c.bot, notice)
 
 
 # ---------- Задания ----------
@@ -5777,11 +5848,6 @@ async def user_card(uid: int):
     has_e = in_code or bool(await fetchone("SELECT 1 FROM reset_access WHERE user_id=?", (uid,)))
     uname = f"@{u['username']}" if u["username"] else "—"
 
-    # --- индивидуальные настройки пользователя ---
-    custom = u["ref_reward_custom"]
-    rr_line = (f"🎁 Награда за реферала: <b>{fmt(custom)} ⭐</b> (индивидуальная)" if custom is not None
-               else f"🎁 Лимит за реферала: {fmt(await ref_reward_for(u))} ⭐ (стандартный)")
-    thr_line = f"🎯 Порог для рефералов: {(await revenue_target(u))/10000:.2f} ₽ после комиссий"
     gc_line = f"🔢 Спонсоров при входе: {u['gate_target'] or 'по профилю (5 или 7)'}"
     if u["referrer_id"]:
         a=await activity(uid)
@@ -5794,13 +5860,10 @@ async def user_card(uid: int):
                 reason+=" · сообщение в очереди"
         elif not u["gate_ok"]:
             reason="вход не завершён"
-        elif a["ext"]<5 and u["gate_job_goal"]>a["tasks"]:
-            reason=f"ещё заданий: {u['gate_job_goal']-a['tasks']}"
         elif await pending_gate_mg(uid):
             reason="MGram проверяет оплату"
         else:
-            rev=await revenue(uid)
-            reason=f"проверка условий · учтено {rev['net']/10000:.2f} ₽"
+            reason=f"учтено за подписки {await gate_revenue(uid)/10000:.4f} ₽"
         gc_line+=f"\nИнтеграции: {a['ext']} · свои: {a['own']}\nБонус пригласившему: {reason}"
 
     e_line = ("♻️ Команда /e: доступна ✅" + (" (прописана в коде)" if in_code else "")) if has_e \
@@ -5813,9 +5876,8 @@ async def user_card(uid: int):
             f"📈 Заработано: {fmt(u['earned'])} · 📤 Выведено: {fmt(u['withdrawn'])}\n"
             f"👥 Рефералов: {invited} · ✅ Заданий: {done} (живых: {valid})\n\n"
             f"{await mg_summary(uid)}\n\n"
-            f"<b>Индивидуальные настройки:</b>\n"
-            f"{rr_line}\n"
-            f"{thr_line}\n"
+            f"🎁 {BONUS_RULE}\n"
+            f"Правила приняты: {u['policy_at'] or '—'}\n"
             f"{gc_line}\n\n"
             f"{e_line}\n"
             f"Статус: {'🚫 забанен' if u['banned'] else '✅ активен'}")
@@ -5827,9 +5889,6 @@ async def user_card(uid: int):
         [btn("➕ Начислить", cb=f"a:uadd:{uid}", style="success"),
          btn("➖ Списать", cb=f"a:usub:{uid}", style="danger")],
         [btn(f"👥 Рефералы ({invited})", cb=f"a:uref:{uid}:0", style="primary")],
-        [btn("🎁 Награда за реферала", cb=f"a:ucr:{uid}", style="success")],
-        [btn("🎯 Порог выручки", cb=f"a:uct:{uid}", style="success")],
-
         [e_btn],
         [btn("✅ Разбанить" if u["banned"] else "🚫 Забанить", cb=f"a:uban:{uid}", style="primary")],
         [btn("◀️ Назад", cb="a:users")])
@@ -5925,7 +5984,6 @@ async def a_user_refs(c: CallbackQuery):
     owner = await get_user(uid)
     if not owner:
         return await c.answer("Не найден")
-    need = (await revenue_target(owner))/10000   # индивидуальный порог этого пользователя (или общий)
     total = await ref_count(uid)
     rows = await fetchall(f"""
         WITH page AS (SELECT * FROM users WHERE referrer_id=? ORDER BY created_at,id LIMIT ? OFFSET ?),
@@ -5934,17 +5992,18 @@ async def a_user_refs(c: CallbackQuery):
                  FROM ({TEAM_ACTIONS}) a JOIN page p ON p.id=a.user_id
                  WHERE a.penalized=0 GROUP BY a.user_id),
         rev AS (SELECT d.user_id, SUM(d.net_units) net FROM ({FINANCE_ROWS}) d
-                JOIN page p ON p.id=d.user_id WHERE d.penalized=0 GROUP BY d.user_id)
+                JOIN page p ON p.id=d.user_id WHERE COALESCE(d.penalized,0)=0 AND d.from_gate=1
+                  AND d.provider IN ('mgram','tgrass','piarflow') GROUP BY d.user_id)
         SELECT p.*,acts.gates,acts.jobs,acts.remote,rev.net FROM page p
         LEFT JOIN acts ON acts.user_id=p.id LEFT JOIN rev ON rev.user_id=p.id
         ORDER BY p.created_at,p.id""",(uid,REF_PAGE,page*REF_PAGE))
     lines = [f"👥 <b>Рефералы {esc(owner['full_name'])}</b>",await team_report(uid,True),
-             f"\n<b>По каждому · порог {need:.2f} ₽</b>"]
+             "\n<b>Доход от обязательных подписок после комиссии</b>"]
     for i,r in enumerate(rows,start=page*REF_PAGE+1):
         name = f"@{esc(r['username'])}" if r["username"] else esc((r["full_name"] or "Без имени")[:36])
         mark = "⚠️ Отписка" if r["ref_penalized"] else (f"✅ +{fmt(r['ref_paid_amount'])} ⭐" if r["ref_paid"] else "⏳ Без бонуса")
         lines.append(f"{i}. {name} · <code>{r['id']}</code> · {mark}\n"
-                     f"При входе {r['gates'] or 0} · заданий {r['jobs'] or 0} · интеграций всего {r['remote'] or 0} · {(r['net'] or 0)/10000:.2f} ₽")
+                     f"При входе {r['gates'] or 0} · заданий {r['jobs'] or 0} · интеграций всего {r['remote'] or 0} · {(r['net'] or 0)/10000:.4f} ₽")
     if not rows:
         lines.append("Пока никого.")
     lines.append("\nИнтеграции включают задания при входе и после него.")
@@ -5960,25 +6019,9 @@ async def a_user_refs(c: CallbackQuery):
     await c.answer()
 
 
-# ---------- Индивидуальная награда за реферала ----------
-@admin.callback_query(F.data.startswith("a:ucr:"))
-async def a_user_custom(c: CallbackQuery, state: FSMContext):
-    uid = int(c.data.split(":")[2])
-    u = await get_user(uid)
-    if not u:
-        return await c.answer("Не найден")
-    await state.set_state(UserAdm.custom)
-    await state.update_data(uid=uid)
-    cur = f"{fmt(u['ref_reward_custom'])} ⭐" if u["ref_reward_custom"] is not None \
-        else f"стандартная ({fmt(await ref_reward_for(u))} ⭐)"
-    await edit(c, f"🎁 <b>Награда за реферала для {esc(u['full_name'])}</b>\n\n"
-                  f"Сейчас: {cur}\n\n"
-                  f"Введи лимит бонуса в ⭐ за приглашённого "
-                  f"(<code>1</code>, <code>1,5</code> или <code>3</code>).\n"
-                  f"Действует на новые начисления; уже выданные не меняются.",
-               kb([btn("♻️ Вернуть стандартную", cb=f"a:ucrx:{uid}", style="danger")],
-                  [btn("✖️ Отмена", cb=f"a:ucrc:{uid}", style="primary")]))
-    await c.answer()
+@admin.callback_query(F.data.startswith(("a:ucr:", "a:ucrx:", "a:uct:", "a:uctx:")))
+async def old_bonus_settings(c: CallbackQuery):
+    await c.answer(BONUS_RULE, show_alert=True)
 
 
 @admin.callback_query(F.data.startswith("a:ucrc:"))
@@ -5987,88 +6030,6 @@ async def a_user_custom_cancel(c: CallbackQuery, state: FSMContext):
     text, markup = await user_card(int(c.data.split(":")[2]))
     await edit(c, text, markup)
     await c.answer()
-
-
-@admin.callback_query(F.data.startswith("a:ucrx:"))
-async def a_user_custom_reset(c: CallbackQuery, state: FSMContext):
-    uid = int(c.data.split(":")[2])
-    await run("UPDATE users SET ref_reward_custom=NULL WHERE id=?", (uid,))
-    await run("UPDATE users SET ref_due=1 WHERE referrer_id=? AND ref_wait=1", (uid,))
-    await state.clear()
-    text, markup = await user_card(uid)
-    await edit(c, text, markup)
-    await c.answer("Стандартная награда ♻️")
-
-
-@admin.message(UserAdm.custom, F.text)
-async def a_user_custom_value(m: Message, state: FSMContext):
-    v = m.text.strip().replace(",", ".")
-    d = await state.get_data()
-    if v == "-":
-        await run("UPDATE users SET ref_reward_custom=NULL WHERE id=?", (d["uid"],))
-    else:
-        try:
-            r = float(v)
-            if r not in (1,1.5,3):
-                raise ValueError
-        except Exception:
-            return await m.answer("❌ Введи лимит 1, 1,5 или 3 ⭐ (или «-» чтобы вернуть стандартную)")
-        await run("UPDATE users SET ref_reward_custom=? WHERE id=?", (r, d["uid"]))
-    await run("UPDATE users SET ref_due=1 WHERE referrer_id=? AND ref_wait=1", (d["uid"],))
-    await state.clear()
-    text, markup = await user_card(d["uid"])
-    await m.answer("✅ Сохранено\n\n" + text, reply_markup=markup)
-
-
-# ---------- Индивидуальный порог спонсоров (сколько спонсоров должен выполнить его реферал) ----------
-@admin.callback_query(F.data.startswith("a:uct:"))
-async def a_user_thr(c: CallbackQuery, state: FSMContext):
-    uid = int(c.data.split(":")[2])
-    u = await get_user(uid)
-    if not u:
-        return await c.answer("Не найден")
-    await state.set_state(UserAdm.thr)
-    await state.update_data(uid=uid)
-    await edit(c, f"🎯 <b>Порог выручки для рефералов {esc(u['full_name'])}</b>\n\n"
-                  f"Сейчас: {(await revenue_target(u))/10000:.2f} ₽. Введи сумму после комиссий (например 2,40).\n"
-                  f"Применяется и к уже приглашённым, которым награда ещё не выдана.",
-               kb([btn("♻️ Вернуть стандартный", cb=f"a:uctx:{uid}", style="danger")],
-                  [btn("✖️ Отмена", cb=f"a:ucrc:{uid}", style="primary")]))
-    await c.answer()
-
-
-@admin.callback_query(F.data.startswith("a:uctx:"))
-async def a_user_thr_reset(c: CallbackQuery, state: FSMContext):
-    uid = int(c.data.split(":")[2])
-    await run("UPDATE users SET ref_rub_custom=NULL WHERE id=?", (uid,))
-    await run("UPDATE users SET ref_due=1 WHERE referrer_id=? AND ref_wait=1", (uid,))
-    await state.clear()
-    text, markup = await user_card(uid)
-    await edit(c, text, markup)
-    await c.answer("Стандартный порог ♻️")
-
-
-@admin.message(UserAdm.thr, F.text)
-async def a_user_thr_value(m: Message, state: FSMContext):
-    v = m.text.strip()
-    d = await state.get_data()
-    if v == "-":
-        await run("UPDATE users SET ref_rub_custom=NULL WHERE id=?", (d["uid"],))
-    else:
-        try:
-            n = float(v.replace(",","."))
-            if not (0.01 <= n <= 10000 and cents(n)/100==n):
-                raise ValueError
-        except ValueError:
-            return await m.answer("Введи сумму от 0,01 до 10000 ₽ или «-» для сброса")
-        await run("UPDATE users SET ref_rub_custom=? WHERE id=?", (n, d["uid"]))
-    await run("UPDATE users SET ref_due=1 WHERE referrer_id=? AND ref_wait=1", (d["uid"],))
-    await state.clear()
-    text, markup = await user_card(d["uid"])
-    await m.answer("✅ Сохранено\n\n" + text, reply_markup=markup)
-
-
-
 
 
 # ---------- Рассылка ----------
@@ -6150,20 +6111,18 @@ async def a_cast_go(c: CallbackQuery, state: FSMContext):
 
 # ---------- Настройки ----------
 async def settings_view():
-    rr,rt = await get_setting("ref_reward"),await get_setting("ref_rub")
     pen = await get_setting("unsub_penalty")
     pen_task = await get_setting("unsub_penalty_task")
 
     text = (f"⚙️ <b>Настройки (общие, для всех)</b>\n\n"
             "Награда за задание: 0,25 ⭐\n"
             f"Дополнительные задания без расчёта дохода: {'вкл.' if EXTRA_TASKS else 'выкл.'}\n"
-            f"💰 Лимит за реферала: <b>{fmt(min(rr,3))}</b> ⭐ (максимум 3)\n"
-            f"⭐ Только свои — 1. С интеграциями — 3, если прогноз покрывает стоимость 3 звёзд, иначе 1,5. Расчёт: 1,30 ₽ минус 20% за интеграцию и 0,30 ₽ за своего.\n🎯 Порог для заданий без подписок: <b>{rt:.2f} ₽</b>\n"
+            f"🎁 {BONUS_RULE}\n"
+            "Свои спонсоры и отдельные задания в порог не входят.\n"
             "🔢 Спонсоров при входе: 5 или 7 по профилю\n"
             f"😡 Штраф за отписку: спонсор <b>{fmt(pen)}</b> ⭐ · задание <b>{fmt(pen_task)}</b> ⭐\n"
-            "Индивидуальный лимит и порог задаются в карточке пользователя.")
-    return text, kb([btn("💰 Лимит за реферала", cb="a:set:ref_reward", style="primary")],
-                    [btn("🎯 Порог выручки", cb="a:set:ref_rub", style="primary")],
+            )
+    return text, kb(
                     [btn("😡 Штраф: спонсор", cb="a:set:unsub_penalty", style="danger"),
                      btn("😡 Штраф: задание", cb="a:set:unsub_penalty_task", style="danger")],
 
@@ -6181,15 +6140,15 @@ async def a_set(c: CallbackQuery, state: FSMContext):
 @admin.callback_query(F.data.startswith("a:set:"))
 async def a_set_key(c: CallbackQuery, state: FSMContext):
     key = c.data.split(":")[2]
-    if key in ("gate_max","mg_fee") or (key.endswith("_reward") and key!="ref_reward"):
+    if key in ("ref_reward", "ref_rub"):
+        return await c.answer(BONUS_RULE, show_alert=True)
+    if key in ("gate_max","mg_fee") or key.endswith("_reward"):
         return await c.answer("5 или 7 мест по профилю, за задание 0,25 ⭐.",show_alert=True)
     await state.set_state(SetSt.value)
     await state.update_data(key=key)
     label = {"star_cost": "полную стоимость выплаты 1 ⭐ в рублях, включая комиссии",
              "rate_tgrass":"ставку TGrass до комиссии в ₽",
              "rate_piarflow":"ставку PiarFlow до комиссии в ₽",
-             "ref_reward": "лимит за реферала (1, 1,5 или 3 ⭐)",
-             "ref_rub": "порог выручки для бонуса в ₽ после комиссий",
              "mg_fee": "комиссию вывода MGram целым числом от 0 до 99 (%)",
              "ref_min": "минимум спонсоров, при котором платим (шт.)",
              "unsub_penalty": "штраф за отписку от спонсора (⭐)",
@@ -6216,11 +6175,9 @@ async def a_set_value(m: Message, state: FSMContext):
                 raise ValueError
         elif not math.isfinite(v) or v <= 0:
             raise ValueError
-        if d["key"] in ("star_cost","ref_rub","rate_piarflow","rate_tgrass"):
+        if d["key"] in ("star_cost","rate_piarflow","rate_tgrass"):
             if v > 10000 or cents(v)/100 != v:
                 return await m.answer("Введи цену от 0,01 до 10000 ₽, максимум два знака после запятой.")
-        if d["key"] == "ref_reward" and v not in (1,1.5,3):
-            return await m.answer("Лимит 1, 1,5 или 3 ⭐.")
         if d["key"] in ("ref_tasks", "ref_min", "gate_max"):
             v = int(v)
             if d["key"]=="gate_max" and not 5<=v<=GATE_CUSTOM_MAX:
@@ -6231,11 +6188,9 @@ async def a_set_value(m: Message, state: FSMContext):
     await run("INSERT OR REPLACE INTO settings(key,value) VALUES(?,?)", (d["key"], str(v)))
     _SET_CACHE.clear()
     await state.clear()
-    if d["key"] in ("ref_rub","ref_reward","star_cost"):
-        await run("UPDATE users SET ref_due=1 WHERE ref_wait=1 AND ref_penalized=0 AND ref_paid=0")
     if d["key"]=="mg_fee":
         return await m.answer(f"Комиссия {v:g}% для будущих начислений",reply_markup=kb([btn("📊 Экономика",cb="a:economy")]))
-    if d["key"] in ("star_cost","ref_rub","rate_piarflow","rate_tgrass"):
+    if d["key"] in ("star_cost","rate_piarflow","rate_tgrass"):
         return await m.answer(f"✅ Сохранено {v:g} ₽", reply_markup=kb([btn("📊 Экономика", cb="a:economy")]))
     text, markup = await settings_view()
     await m.answer("✅ Сохранено\n\n" + text, reply_markup=markup)
@@ -6627,7 +6582,15 @@ REQUIRED_COLUMNS["ext_tasks"]["net_percent"]="INTEGER"
 REQUIRED_COLUMNS["users"].update({"op_read":"INTEGER DEFAULT 0","gate_target":"INTEGER DEFAULT 0","gate_poll_at":"INTEGER DEFAULT 0",
                                   "gate_until":"INTEGER DEFAULT 0","gate_welcome":"INTEGER DEFAULT 0"})
 REQUIRED_COLUMNS["users"]["gate_job_goal"]="INTEGER DEFAULT 0"
-SCHEMA_V="31"
+REQUIRED_COLUMNS["users"].update({"policy_at": "TEXT", "policy_prompt": "INTEGER", "profile_bonus": "INTEGER"})
+REQUIRED_COLUMNS["penalty_log"] = {
+    "waived_wid": "INTEGER", "source_table": "TEXT", "source_key": "INTEGER", "inviter_id": "INTEGER",
+}
+REQUIRED_COLUMNS["withdrawals"].update({
+    "penalty_start": "INTEGER", "penalty_end": "INTEGER", "closed_at": "TEXT", "closed_by": "INTEGER",
+    "waived_amount": "REAL DEFAULT 0",
+})
+SCHEMA_V="33"
 
 # ---------- Капча ----------
 CAPTCHA = (("🍎", "яблоко"), ("🚗", "машину"), ("🐶", "собаку"), ("⚽", "мяч"),
@@ -6790,7 +6753,7 @@ def same(a: str, b: str) -> bool:
     return bool(a) and bool(b) and hmac.compare_digest(a.encode(), b.encode())
 
 
-BUILD_TAG="flowly-42"
+BUILD_TAG="flowly-45"
 
 
 @app.get("/api/version")
@@ -6805,22 +6768,22 @@ async def webhook(request: Request):
     if not WEBHOOK_SECRET or not same(request.headers.get("x-telegram-bot-api-secret-token", ""),
                                         WEBHOOK_SECRET):
         reason="missing_env" if not WEBHOOK_SECRET else ("missing_header" if not request.headers.get("x-telegram-bot-api-secret-token") else "mismatch")
-        logging.warning("flowly-42 webhook rejected reason=%s",reason)
+        logging.warning("flowly-45 webhook rejected reason=%s",reason)
         raise HTTPException(403, "bad secret")
     data = await request.json()
     support_request=((data.get("message") or {}).get("text") or "").split("@")[0].strip()=="/support"
     if support_request:
-        logging.warning("flowly-42 support received")
+        logging.warning("flowly-45 support received")
     bot = make_bot()
     try:
         if await is_spam(bot, data):
-            if support_request: logging.warning("flowly-42 support rate limited")
+            if support_request: logging.warning("flowly-45 support rate limited")
             return {"ok": True}
         update = Update.model_validate(data, context={"bot": bot})
         async with db.session():
             await ensure_ready(bot)
             await dp.feed_update(bot, update)
-            if support_request: logging.warning("flowly-42 support dispatch finished")
+            if support_request: logging.warning("flowly-45 support dispatch finished")
             await check_unsubs_if_due(bot)
     except DBBusy:
         raise HTTPException(503, "db busy")  # Telegram повторит этот апдейт позже
