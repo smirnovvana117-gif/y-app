@@ -258,3 +258,51 @@ class BotTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(texts), 2)
         self.assertIn("Твоя реферальная ссылка", texts[0])
         self.assertIn("доступных заданий нет", texts[1])
+
+    async def test_referral_layout(self):
+        text = await index.ref_text(await index.get_user(1))
+        self.assertIn("друзей, отправляй\nеё во все чаты", text)
+        self.assertTrue(text.endswith(f"╚ После проверки подписок ты получаешь 3 {index.STAR}"))
+        self.assertIn("Приглашено тобой:</b> 1", text)
+
+    async def test_prompt_replaced_and_deleted_after_confirmation(self):
+        self.bot.send_message.return_value.message_id = 90
+        await index.show_gate_prompt(self.bot, 2, 2, [])
+        self.bot.send_message.return_value.message_id = 91
+        await index.show_gate_prompt(self.bot, 2, 2, [])
+        self.bot.delete_message.assert_awaited_once_with(chat_id=2, message_id=90)
+        await index.run("UPDATE users SET cap_ok=1 WHERE id=2")
+        c = AsyncMock()
+        c.bot = self.bot
+        c.from_user = User(id=2, first_name="B", is_bot=False)
+        c.message.chat.id = 2
+        c.message.message_id = 91
+        with patch.object(index, "limited_pending", return_value=[("own", {"url":"https://t.me/channel"})]), \
+                patch.object(index, "inspect_gate", return_value=True):
+            await index.gate_check(c)
+        self.assertEqual(self.bot.delete_message.await_count, 1)
+        c.message.edit_text.assert_awaited_once()
+        await self.subscribe(5)
+        with patch.object(index, "send_task"):
+            await index.gate_check(c)
+        self.bot.delete_message.assert_awaited_with(chat_id=2, message_id=91)
+        self.assertEqual(self.bot.delete_message.await_count, 2)
+        self.assertIsNone(await index.fetchone("SELECT * FROM gate_prompt WHERE user_id=2"))
+
+    async def test_background_removes_prompt_and_opens_menu(self):
+        await index.run("INSERT INTO gate_prompt VALUES(2,2,31)")
+        await self.subscribe(5)
+        sent = self.bot.send_message.return_value
+        sent.bot = self.bot
+        with patch.object(index, "send_task") as task:
+            await index.finish_gate(self.bot, 2, background=True)
+            task.assert_awaited_once()
+        self.bot.delete_message.assert_awaited_once_with(chat_id=2, message_id=31)
+        self.assertEqual(sent.answer.await_args_list[0].args[0], "⭐")
+
+    async def test_prompt_delete_fallback(self):
+        await index.run("INSERT INTO gate_prompt VALUES(2,2,31)")
+        self.bot.delete_message.side_effect = index.TelegramBadRequest(method=None, message="too old")
+        await index.clear_gate_prompt(self.bot, 2)
+        self.bot.edit_message_text.assert_awaited_once_with(
+            "Проверка завершена.", chat_id=2, message_id=31, reply_markup=None)

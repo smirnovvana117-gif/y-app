@@ -3,7 +3,7 @@
 Реферальный бот со звёздами — версия для Vercel (webhook + хранение базы в Redis/Upstash).
 Работает через api/index.py (FastAPI). Локально не запускается (нет polling).
 
-Flowly 36. Существующая база сохраняется. Окно MGram ОП (установи максимум 5 в самом MGram) → TGrass → свои.
+Flowly 37. Существующая база сохраняется. Окно MGram ОП (установи максимум 5 в самом MGram) → TGrass → свои.
 MGRAM_KEY нужен и для сверки ОП, и для отдельных заданий. При входе не вызываем /tasks.
 Без task_ids метод /tasks/check показывает последний список, если MGram его передал.
 Последний список может не содержать автоматическую ОП. При no_list продолжаем без второго списка.
@@ -62,14 +62,14 @@ import aiohttp
 from aiogram import BaseMiddleware, Bot, Dispatcher, F, Router
 from aiogram.client.default import DefaultBotProperties
 from aiogram.enums import ParseMode
-from aiogram.exceptions import TelegramBadRequest, TelegramRetryAfter
+from aiogram.exceptions import TelegramAPIError, TelegramBadRequest, TelegramRetryAfter
 from aiogram.filters import Command, CommandObject, CommandStart, StateFilter
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
 from aiogram.fsm.storage.base import BaseStorage
 from aiogram.types import (
     CallbackQuery, ChatMemberUpdated, CopyTextButton, InlineKeyboardButton, InlineKeyboardMarkup,
-    KeyboardButton, Message, ReplyKeyboardMarkup,
+    KeyboardButton, Message, ReplyKeyboardMarkup, User,
 )
 
 # ============================== КОНФИГ ==============================
@@ -565,6 +565,7 @@ async def init_db():
     CREATE INDEX IF NOT EXISTS task_watch_due ON task_watch(due);
     CREATE TABLE IF NOT EXISTS fsm(k TEXT PRIMARY KEY, state TEXT, data TEXT);
     CREATE TABLE IF NOT EXISTS cast_log(ck TEXT, user_id INTEGER, ok INTEGER, PRIMARY KEY(ck, user_id));
+    CREATE TABLE IF NOT EXISTS gate_prompt(user_id INTEGER PRIMARY KEY, chat_id INTEGER, message_id INTEGER);
     CREATE TABLE IF NOT EXISTS gate_items(user_id INTEGER, src TEXT, row_id INTEGER, PRIMARY KEY(user_id, src, row_id));
     CREATE TABLE IF NOT EXISTS reset_access(user_id INTEGER PRIMARY KEY);
     CREATE VIEW IF NOT EXISTS done_tasks AS
@@ -839,13 +840,13 @@ async def ref_text(u) -> str:
     return (
         f"<b>Получай до {rr} {STAR} за каждого приглашенного друга!</b>\n\n"
         f'<i>{LINK_E} Твоя реферальная ссылка:</i>\n\n<i><a href="{link}">{link}</a></i>\n\n'
-        f"<b>{PARTY} Приглашай по этой ссылке своих друзей, отправляй её во все чаты "
+        f"<b>{PARTY} Приглашай по этой ссылке своих друзей, отправляй\nеё во все чаты "
         f"и зарабатывай Звёзды!</b>\n\n"
         f"<b>Приглашено тобой:</b> {cnt} {USER_E}\n\n"
         f"{HEART}<b>Как это работает:</b>\n"
         f"╠ Отправь свою ссылку другу\n"
         f"╠ Друг заходит и подписывается на спонсоров\n"
-        f"╚ После проверки подписок ты получаешь до {rr} {STAR} в зависимости от состава спонсоров"
+        f"╚ После проверки подписок ты получаешь {rr} {STAR}"
     )
 
 def ref_kb(u) -> InlineKeyboardMarkup:
@@ -2941,6 +2942,34 @@ async def limited_pending(uid,target):
     return selected
 
 
+async def clear_gate_prompt(bot, uid, clicked=None):
+    """Убираем также старые сообщения с кнопкой, отправленные до обновления."""
+    saved = await fetchone("SELECT * FROM gate_prompt WHERE user_id=?", (uid,))
+    targets = set()
+    if saved:
+        targets.add((saved["chat_id"], saved["message_id"]))
+    if clicked is not None:
+        targets.add((clicked.chat.id, clicked.message_id))
+    for chat_id, mid in targets:
+        try:
+            await bot.delete_message(chat_id=chat_id, message_id=mid)
+        except TelegramAPIError:
+            try:
+                await bot.edit_message_text("Проверка завершена.", chat_id=chat_id,
+                                            message_id=mid, reply_markup=None)
+            except TelegramAPIError:
+                logging.info("Не удалось убрать окно подписки %s", mid)
+    if saved:
+        await run("DELETE FROM gate_prompt WHERE user_id=?", (uid,))
+
+
+async def show_gate_prompt(bot, uid, chat_id, items, text=GATE_TEXT):
+    sent = await bot.send_message(chat_id, text, reply_markup=gate_kb(items))
+    await clear_gate_prompt(bot, uid)
+    await run("INSERT INTO gate_prompt(user_id,chat_id,message_id) VALUES(?,?,?)",
+              (uid, chat_id, sent.message_id))
+
+
 async def finish_gate(bot,uid,background=False,exhausted=False):
     a=await activity(uid)
     target=await gate_limit(uid)
@@ -2956,6 +2985,16 @@ async def finish_gate(bot,uid,background=False,exhausted=False):
         ("DELETE FROM gate_items WHERE user_id=?",(uid,))])
     if cur.rowcount:
         await try_pay_referrer(bot,uid)
+        if background and await fetchone("SELECT 1 FROM gate_prompt WHERE user_id=? AND chat_id=?", (uid,uid)):
+            u = await get_user(uid)
+            tg = User(id=uid, is_bot=False, first_name=u["full_name"] or str(uid),
+                      username=u["username"], is_premium=bool(u["premium"]))
+            try:
+                sent = await bot.send_message(uid, await subscription_thanks())
+                await run("UPDATE users SET gate_welcome=0 WHERE id=?", (uid,))
+                await enter_bot(sent, tg)
+            except TelegramAPIError:
+                logging.warning("Не удалось открыть меню после фоновой проверки %s", uid)
     return True
 
 
@@ -3015,7 +3054,7 @@ async def gate_show(bot: Bot, tgu, chat_id: int) -> bool:
     if not items:
         await finish_gate(bot,uid,exhausted=True)
         return False
-    await bot.send_message(chat_id,GATE_TEXT,reply_markup=gate_kb(items))
+    await show_gate_prompt(bot, uid, chat_id, items)
     ts=int(time.time())
     await run("UPDATE users SET gate_poll_at=?,gate_until=? WHERE id=?",(ts+20,ts+3600,uid))
     return True
@@ -3074,20 +3113,21 @@ async def enter_bot(target: Message, tgu):
     u = await get_user(tgu.id)
     if not u or not (u["gate_ok"] or (ADMIN_SKIP_GATE and tgu.id in ADMIN_IDS)):
         return
+    await clear_gate_prompt(target.bot, tgu.id)
     if u["gate_welcome"]:
         a = await activity(tgu.id)
         if a["own"] or a["ext"]:
-            await thank_subscriber(target)
+            await target.answer(await subscription_thanks())
         await run("UPDATE users SET gate_welcome=0 WHERE id=?", (tgu.id,))
     await target.answer("⭐", reply_markup=main_kb(tgu.id))
     await show_earnings(target, tgu, u)
 
 
-async def thank_subscriber(target):
+async def subscription_thanks():
     days=int(await get_setting("unsub_days"))
     text=(f"{CHECK_E} Спасибо за подписку!\n\n{WARN_E} Не отписывайся от каналов в течение как минимум {days} дней. "
           "В противном случае, ты получишь штраф или блокировку аккаунта.")
-    await target.answer(text)
+    return text
 
 
 async def show_earnings(target, tgu, u):
@@ -3247,7 +3287,7 @@ async def cmd_reset(m: Message, state: FSMContext):
     if m.chat.type != "private" or not m.from_user:
         return
     if not await can_reset(m.from_user.id):
-        logging.info("flowly-36 reset denied uid=%s", m.from_user.id)
+        logging.info("flowly-37 reset denied uid=%s", m.from_user.id)
         return await m.answer("Нет доступа к /e. Попроси администратора выдать доступ этому аккаунту.")
     await state.clear()
     u, _ = await get_or_create_user(m.from_user)
@@ -3261,9 +3301,9 @@ async def cmd_reset(m: Message, state: FSMContext):
     try:
         await db.batch(ops)
     except sqlite3.Error:
-        logging.exception("flowly-36 reset failed uid=%s", uid)
+        logging.exception("flowly-37 reset failed uid=%s", uid)
         return await m.answer("Сброс не выполнен. Ошибка базы данных.")
-    logging.info("flowly-36 reset completed uid=%s", uid)
+    logging.info("flowly-37 reset completed uid=%s", uid)
     await m.answer("♻️ Аккаунт сброшен: заработок, задания и привязка к рефереру обнулены.\n"
                    "Теперь перейди по реферальной ссылке — и ты снова будешь считаться рефералом.")
 
@@ -3636,16 +3676,8 @@ async def gate_check(c: CallbackQuery):
         if not await gate_show(c.bot,c.from_user,c.message.chat.id):
             await enter_bot(c.message,c.from_user)
         return
-    old_retry=False
-    markup=getattr(c.message,"reply_markup",None)
-    if markup and isinstance(markup.inline_keyboard,(tuple,list)):
-        old_retry=any(b.text=="Проверить снова" and b.callback_data=="gate:check"
-                      for row in markup.inline_keyboard for b in row)
-    if old_retry:
-        try:
-            await c.message.delete()
-        except TelegramBadRequest:
-            pass
+    if u["gate_ok"]:
+        await clear_gate_prompt(c.bot, uid, c.message)
     if u["gate_ok"] and not u["gate_welcome"]:
         if u["referrer_id"] and not u["ref_paid"] and not u["ref_penalized"]:
             await try_pay_referrer(c.bot,uid)
@@ -3663,21 +3695,12 @@ async def gate_check(c: CallbackQuery):
                 await c.message.edit_text(text,reply_markup=gate_kb(remaining))
             except TelegramBadRequest as ex:
                 if "not modified" not in str(ex):
-                    await c.message.answer(text,reply_markup=gate_kb(remaining))
+                    await show_gate_prompt(c.bot, uid, c.message.chat.id, remaining, text)
             return
-        if not await finish_gate(c.bot,uid):
-            if not old_retry:
-                try:
-                    await c.message.edit_reply_markup(reply_markup=None)
-                except TelegramBadRequest:
-                    pass
-            if await gate_show(c.bot,c.from_user,c.message.chat.id):
-                return
-    if not old_retry:
-        try:
-            await c.message.edit_reply_markup(reply_markup=None)
-        except TelegramBadRequest:
-            pass
+        finished = await finish_gate(c.bot,uid)
+        await clear_gate_prompt(c.bot, uid, c.message)
+        if not finished and await gate_show(c.bot,c.from_user,c.message.chat.id):
+            return
     await enter_bot(c.message,c.from_user)
 
 
@@ -4139,13 +4162,13 @@ async def help_open(m: Message,state:FSMContext):
     await state.clear()
     if m.chat.type!="private":
         return await m.answer("Открой /support в личном чате с ботом.")
-    logging.warning("flowly-36 support handler")
+    logging.warning("flowly-37 support handler")
     try:
         text,markup=await help_list(m.from_user.id)
         await m.answer(text,reply_markup=markup)
-        logging.warning("flowly-36 support sent")
+        logging.warning("flowly-37 support sent")
     except Exception as exc:
-        logging.error("flowly-36 support failed %s",type(exc).__name__)
+        logging.error("flowly-37 support failed %s",type(exc).__name__)
         await m.answer("Не удалось открыть список обращений. Связаться с поддержкой можно здесь " + HELP_LINK)
 
 
@@ -6449,7 +6472,7 @@ def same(a: str, b: str) -> bool:
     return bool(a) and bool(b) and hmac.compare_digest(a.encode(), b.encode())
 
 
-BUILD_TAG="flowly-36"
+BUILD_TAG="flowly-37"
 
 
 @app.get("/api/version")
@@ -6464,22 +6487,22 @@ async def webhook(request: Request):
     if not WEBHOOK_SECRET or not same(request.headers.get("x-telegram-bot-api-secret-token", ""),
                                         WEBHOOK_SECRET):
         reason="missing_env" if not WEBHOOK_SECRET else ("missing_header" if not request.headers.get("x-telegram-bot-api-secret-token") else "mismatch")
-        logging.warning("flowly-36 webhook rejected reason=%s",reason)
+        logging.warning("flowly-37 webhook rejected reason=%s",reason)
         raise HTTPException(403, "bad secret")
     data = await request.json()
     support_request=((data.get("message") or {}).get("text") or "").split("@")[0].strip()=="/support"
     if support_request:
-        logging.warning("flowly-36 support received")
+        logging.warning("flowly-37 support received")
     bot = make_bot()
     try:
         if await is_spam(bot, data):
-            if support_request: logging.warning("flowly-36 support rate limited")
+            if support_request: logging.warning("flowly-37 support rate limited")
             return {"ok": True}
         update = Update.model_validate(data, context={"bot": bot})
         async with db.session():
             await ensure_ready(bot)
             await dp.feed_update(bot, update)
-            if support_request: logging.warning("flowly-36 support dispatch finished")
+            if support_request: logging.warning("flowly-37 support dispatch finished")
             await check_unsubs_if_due(bot)
     except DBBusy:
         raise HTTPException(503, "db busy")  # Telegram повторит этот апдейт позже
