@@ -63,7 +63,7 @@ import aiohttp
 from aiogram import BaseMiddleware, Bot, Dispatcher, F, Router
 from aiogram.client.default import DefaultBotProperties
 from aiogram.enums import ParseMode
-from aiogram.exceptions import TelegramBadRequest, TelegramForbiddenError, TelegramRetryAfter
+from aiogram.exceptions import TelegramBadRequest, TelegramRetryAfter
 from aiogram.filters import Command, CommandObject, CommandStart, StateFilter
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
@@ -589,6 +589,14 @@ async def init_db():
     ver = await fetchone("SELECT value FROM settings WHERE key='schema_v'")
     if ver and ver["value"] == SCHEMA_V:
         return
+    if ver and ver["value"] == "29":
+        # Только повторная проверка зависших бонусов, без изменения тарифов.
+        await db.batch([
+            ("UPDATE users SET ref_due=1 WHERE gate_ok=1 AND ref_wait=1 "
+             "AND ref_paid=0 AND ref_penalized=0 AND referrer_id IS NOT NULL AND gate_job_goal=0", ()),
+            ("UPDATE settings SET value=? WHERE key='schema_v'", (SCHEMA_V,)),
+        ])
+        return
     old_piar_rates=not any(col["name"]=="net_percent" for col in await fetchall("PRAGMA table_info(ext_tasks)"))
     await migrate_db()
     await db.execute("UPDATE settings SET value='2.05' WHERE key='ref_rub' AND value='2.40'")
@@ -846,7 +854,7 @@ async def ref_text(u) -> str:
         f"{HEART}<b>Как это работает:</b>\n"
         f"╠ Отправь свою ссылку другу\n"
         f"╠ Друг заходит и подписывается на спонсоров\n"
-        f"╚ Ты получаешь до {rr}{STAR} после проверки"
+        f"╚ За все обязательные подписки — 1 {STAR} сразу после проверки, до {rr} {STAR} по подтверждённой выручке"
     )
 
 def ref_kb(u) -> InlineKeyboardMarkup:
@@ -891,7 +899,6 @@ async def profile_text(uid: int) -> str:
         f"<blockquote>Доступно: {fmt(u['balance'])} {STAR}\n"
         f"Заработано всего: {fmt(u['earned'])}\n"
         f"Выведено всего: {fmt(u['withdrawn'])} {STAR}</blockquote>\n\n"
-        f"<b>Ваш профиль</b>\n\n"
         f"├ Выполнено заданий: {done}\n\n"
         f"└ За сегодня: {td}"
     )
@@ -1272,12 +1279,13 @@ async def try_pay_referrer(bot, uid, exhausted=False):
         await run("UPDATE users SET ref_due=0 WHERE id=?", (uid,))
         return
     a = await activity(uid)
-    goal=0 if a["ext"]>=5 else (u["gate_job_goal"] or 0)
+    complete = a["ext"] >= 5 or a["own"] + a["ext"] >= (u["gate_target"] or 5)
+    goal = 0 if complete else (u["gate_job_goal"] or 0)
     if goal:
         if a["tasks"]<goal:
             await run("UPDATE users SET ref_wait=1, ref_due=0 WHERE id=? AND ref_paid=0",(uid,))
             return
-    elif a["ext"]<5 and a["own"]+a["ext"]<(u["gate_target"] or 5):
+    elif not complete:
         await run("UPDATE users SET ref_due=0 WHERE id=?", (uid,))
         return
     score = None
@@ -1298,7 +1306,11 @@ async def try_pay_referrer(bot, uid, exhausted=False):
     award = ref_budget(data["net"], data["paid"], cost, cap, margin)
     waiting = await pending_gate_mg(uid)
     max_award=next((x for x in (300,150,100) if x<=cents(cap)),0)
-    if (waiting and award<max_award) or data["net"] < need or not award:
+    # Полное окно гарантирует базовую звезду. Повышенные уровни зависят
+    # от подтверждённой выручки на момент начисления и лимита пригласившего.
+    if complete and max_award:
+        award = max(100, award) if data["net"] >= need else 100
+    elif (waiting and award < max_award) or data["net"] < need or not award:
         await run("UPDATE users SET ref_wait=1, ref_due=?, score=?, score_info=? WHERE id=?",
                   (int(not cost), score, ("MGram: " if waiting else "")+details, uid))
         return
@@ -3233,7 +3245,7 @@ async def cmd_reset(m: Message, state: FSMContext):
     if m.chat.type != "private" or not m.from_user:
         return
     if not await can_reset(m.from_user.id):
-        logging.info("flowly-32 reset denied uid=%s", m.from_user.id)
+        logging.info("flowly-33 reset denied uid=%s", m.from_user.id)
         return await m.answer("Нет доступа к /e. Попроси администратора выдать доступ этому аккаунту.")
     await state.clear()
     u, _ = await get_or_create_user(m.from_user)
@@ -3247,9 +3259,9 @@ async def cmd_reset(m: Message, state: FSMContext):
     try:
         await db.batch(ops)
     except sqlite3.Error:
-        logging.exception("flowly-32 reset failed uid=%s", uid)
+        logging.exception("flowly-33 reset failed uid=%s", uid)
         return await m.answer("Сброс не выполнен. Ошибка базы данных.")
-    logging.info("flowly-32 reset completed uid=%s", uid)
+    logging.info("flowly-33 reset completed uid=%s", uid)
     await m.answer("♻️ Аккаунт сброшен: заработок, задания и привязка к рефереру обнулены.\n"
                    "Теперь перейди по реферальной ссылке — и ты снова будешь считаться рефералом.")
 
@@ -4137,13 +4149,13 @@ async def help_open(m: Message,state:FSMContext):
     await state.clear()
     if m.chat.type!="private":
         return await m.answer("Открой /support в личном чате с ботом.")
-    logging.warning("flowly-32 support handler")
+    logging.warning("flowly-33 support handler")
     try:
         text,markup=await help_list(m.from_user.id)
         await m.answer(text,reply_markup=markup)
-        logging.warning("flowly-32 support sent")
+        logging.warning("flowly-33 support sent")
     except Exception as exc:
-        logging.error("flowly-32 support failed %s",type(exc).__name__)
+        logging.error("flowly-33 support failed %s",type(exc).__name__)
         await m.answer("Не удалось открыть список обращений. Связаться с поддержкой можно здесь " + HELP_LINK)
 
 
@@ -5219,7 +5231,6 @@ CANCEL_GCH = kb([btn("✖️ Отмена", cb="a:gch", style="danger")])
 
 async def gate_ch_view():
     rows = await fetchall("SELECT * FROM tasks WHERE gate=1 ORDER BY id")
-    n = int(await get_setting("gate_max"))
     btns = []
     for t in rows:
         icon = "🟢" if t["active"] else "⚪"
@@ -5820,7 +5831,7 @@ async def settings_view():
             "Награда за задание: 0,25 ⭐\n"
             f"Дополнительные задания без расчёта дохода: {'вкл.' if EXTRA_TASKS else 'выкл.'}\n"
             f"💰 Лимит за реферала: <b>{fmt(min(rr,3))}</b> ⭐ (максимум 3)\n"
-            f"🎯 Порог выручки после комиссий: <b>{rt:.2f} ₽</b>\n"
+            f"⭐ За полное окно гарантирована 1 звезда.\n🎯 Порог для повышенного бонуса и неполного окна: <b>{rt:.2f} ₽</b>\n"
             "🔢 Спонсоров при входе: 5 или 7 по профилю\n"
             f"😡 Штраф за отписку: спонсор <b>{fmt(pen)}</b> ⭐ · задание <b>{fmt(pen_task)}</b> ⭐\n"
             "Индивидуальный лимит и порог задаются в карточке пользователя.")
@@ -6287,7 +6298,7 @@ REQUIRED_COLUMNS["ext_tasks"]["net_percent"]="INTEGER"
 REQUIRED_COLUMNS["users"].update({"op_read":"INTEGER DEFAULT 0","gate_target":"INTEGER DEFAULT 0","gate_poll_at":"INTEGER DEFAULT 0",
                                   "gate_until":"INTEGER DEFAULT 0","gate_welcome":"INTEGER DEFAULT 0"})
 REQUIRED_COLUMNS["users"]["gate_job_goal"]="INTEGER DEFAULT 0"
-SCHEMA_V="29"
+SCHEMA_V="30"
 
 # ---------- Капча ----------
 CAPTCHA = (("🍎", "яблоко"), ("🚗", "машину"), ("🐶", "собаку"), ("⚽", "мяч"),
@@ -6448,7 +6459,7 @@ def same(a: str, b: str) -> bool:
     return bool(a) and bool(b) and hmac.compare_digest(a.encode(), b.encode())
 
 
-BUILD_TAG="flowly-32"
+BUILD_TAG="flowly-33"
 
 
 @app.get("/api/version")
@@ -6463,22 +6474,22 @@ async def webhook(request: Request):
     if not WEBHOOK_SECRET or not same(request.headers.get("x-telegram-bot-api-secret-token", ""),
                                         WEBHOOK_SECRET):
         reason="missing_env" if not WEBHOOK_SECRET else ("missing_header" if not request.headers.get("x-telegram-bot-api-secret-token") else "mismatch")
-        logging.warning("flowly-32 webhook rejected reason=%s",reason)
+        logging.warning("flowly-33 webhook rejected reason=%s",reason)
         raise HTTPException(403, "bad secret")
     data = await request.json()
     support_request=((data.get("message") or {}).get("text") or "").split("@")[0].strip()=="/support"
     if support_request:
-        logging.warning("flowly-32 support received")
+        logging.warning("flowly-33 support received")
     bot = make_bot()
     try:
         if await is_spam(bot, data):
-            if support_request: logging.warning("flowly-32 support rate limited")
+            if support_request: logging.warning("flowly-33 support rate limited")
             return {"ok": True}
         update = Update.model_validate(data, context={"bot": bot})
         async with db.session():
             await ensure_ready(bot)
             await dp.feed_update(bot, update)
-            if support_request: logging.warning("flowly-32 support dispatch finished")
+            if support_request: logging.warning("flowly-33 support dispatch finished")
             await check_unsubs_if_due(bot)
     except DBBusy:
         raise HTTPException(503, "db busy")  # Telegram повторит этот апдейт позже
@@ -6584,7 +6595,10 @@ async def provider_hook(provider: str, request: Request, key: str = ""):
 @app.api_route("/{full_path:path}", methods=["GET", "POST"], include_in_schema=False)
 async def fallback(request: Request, full_path: str):
     """Страховка: если Vercel отдал приложению не тот путь (rewrite), определяем запрос по содержимому."""
-    if request.method=="GET" and not request.headers.get("authorization") and not request.query_params.get("key") and (full_path.strip("/") in ("api/version","api/index","version") or request.query_params.get("route","").strip("/")=="version"):
+    route = request.query_params.get("route", "").strip("/")
+    if (request.method == "GET" and not request.headers.get("authorization")
+            and not request.query_params.get("key")
+            and (route == "version" or (not route and full_path.strip("/") in ("api/version", "api/index", "version")))):
         return await root()
     if request.method == "POST":
         try:
@@ -6600,8 +6614,7 @@ async def fallback(request: Request, full_path: str):
         qkey = request.query_params.get("key", "")
         if WEBHOOK_SECRET and same(qkey, WEBHOOK_SECRET):
             return await set_webhook(request, key=qkey)  # установка вебхука
-    return {"error": "no route", "seen_path": request.scope["path"],
-            "query_keys": list(request.query_params.keys())}
+    raise HTTPException(status_code=404, detail="Маршрут не найден")
 PENDING_BATCH = 3     # сколько «зависших» наград выдавать за один апдейт
 
 
@@ -6618,9 +6631,6 @@ async def notify_referrer(bot, chat_id: int, text: str):
 
 async def pay_pending_refs(bot):
     """Довыдаёт награды тем, кто уже прошёл окно подписки, но застрял на старом пороге."""
-    cost, _ = await pricing()
-    if not cost:
-        return
     rows = await fetchall(
         "SELECT u.id FROM users u JOIN users r ON r.id=u.referrer_id "
         "WHERE u.gate_ok=1 AND u.ref_paid=0 AND u.ref_penalized=0 "
