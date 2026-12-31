@@ -3,7 +3,7 @@
 Реферальный бот со звёздами — версия для Vercel (webhook + хранение базы в Redis/Upstash).
 Работает через api/index.py (FastAPI). Локально не запускается (нет polling).
 
-Flowly 41. Существующая база сохраняется. Окно MGram ОП (установи максимум 5 в самом MGram) → TGrass → свои.
+Flowly 42. Существующая база сохраняется. Окно MGram ОП (установи максимум 5 в самом MGram) → TGrass → свои.
 MGRAM_KEY нужен и для сверки ОП, и для отдельных заданий. При входе не вызываем /tasks.
 Без task_ids метод /tasks/check показывает последний список, если MGram его передал.
 Последний список может не содержать автоматическую ОП. При no_list продолжаем без второго списка.
@@ -100,7 +100,13 @@ GATE_CUSTOM_MAX = 7
 # =====================================================================
 
 
+# Каждый экземпляр франшизы загружается со своей конфигурацией до создания роутеров.
+PARTNER = globals().get("_partner_config")
+
+
 def key(name: str) -> str:
+    if PARTNER is not None:
+        return PARTNER.get(name, "")
     return os.getenv(name, "").strip()
 
 
@@ -135,25 +141,30 @@ MGRAM_KEY = key("MGRAM_KEY")
 MGRAM_URL = "https://api.mgram.biz"
 OWN_CHANNEL_URL = OWN_CHANNEL_URL.strip() or key("OWN_CHANNEL_URL")
 OWN_CHANNEL_ID = norm_chat_id(OWN_CHANNEL_ID.strip() or key("OWN_CHANNEL_ID"))
-ADMIN_IDS = set(ADMIN_IDS) | {int(x) for x in os.getenv("ADMIN_IDS", "").split(",") if x.strip()}
+if PARTNER is not None:
+    ADMIN_IDS = {int(key("OWNER_ID"))}
+    ADMIN_SKIP_GATE = True
+    OWN_CHANNEL_URL = key("OWN_CHANNEL_URL")
+else:
+    ADMIN_IDS |= {int(x) for x in os.getenv("ADMIN_IDS", "").split(",") if x.strip()}
 
-WITHDRAW_CHANNEL = "@srarsReputation"
+WITHDRAW_CHANNEL = "@srarsReputation" if PARTNER is None else key("WITHDRAW_CHANNEL")
 # Сюда приходят заявки на вывод с кнопками (бот должен быть админом канала).
 # Для приватного канала задай в Vercel переменную WD_CHANNEL_ID (вида -100...).
-WD_REQUEST_CHANNEL = os.getenv("WD_CHANNEL_ID", "").strip() or "@kjhdfbgkhdf"
+WD_REQUEST_CHANNEL = key("WD_CHANNEL_ID") or (key("OWNER_ID") if PARTNER is not None else "@kjhdfbgkhdf")
 FLYER_URL = "https://api.flyerhubs.com"
 FLYER_LIMIT = 10  # сколько заданий Flyer закрепляет за пользователем (макс. 10)
 FLOWLY_URL = "https://flowly.guru/api/v1"
 TGRASS_URL = "https://tgrass.space"
-TGRASS_ENDPOINT = os.getenv("TGRASS_ENDPOINT", "tasks")  # "tasks" — для ботов с заданиями, "offers" — для обязательных офферов
-TGRASS_VERIFY_SSL = os.getenv("TGRASS_VERIFY_SSL", "1") != "0"
+TGRASS_ENDPOINT = key("TGRASS_ENDPOINT") or "tasks"  # "tasks" — для ботов с заданиями, "offers" — для обязательных офферов
+TGRASS_VERIFY_SSL = key("TGRASS_VERIFY_SSL") != "0"
 TRAFSLY_URL = "https://api.trafsly.com/api/v1"
 PIARFLOW_URL = "https://piarflow.com/v1"
-PIARFLOW_NO_TOKEN = os.getenv("PIARFLOW_NO_TOKEN", "0") == "1"  # 1 — если бот подключён в PiarFlow БЕЗ токена бота
+PIARFLOW_NO_TOKEN = key("PIARFLOW_NO_TOKEN") == "1"  # 1 — если бот подключён в PiarFlow БЕЗ токена бота
 TRAFFY_URL = "https://api.traffy.ai/publisher"
 # Кому доступна команда /e (сброс аккаунта для тестов рефералки) «навсегда», из кода.
 # Дополнительно доступ можно выдавать/забирать в админ-панели (Пользователи → карточка → «Выдать /e»).
-RESET_IDS = {792875116, 8789146386, 8956779618}
+RESET_IDS = set() if PARTNER is not None else {792875116, 8789146386, 8956779618}
 POST_PAYOUTS_TO_CHANNEL = False  # True -> после выплаты бот пишет в канал (бот должен быть админом)
 
 # Настройки по умолчанию (потом меняются в админке: ⚙️ Настройки)
@@ -264,7 +275,7 @@ def main_kb(uid: int) -> ReplyKeyboardMarkup:
 
 
 # ============================== БАЗА ДАННЫХ ==============================
-BOT_USERNAME = ""
+BOT_USERNAME = key("USERNAME") if PARTNER is not None else ""
 
 
 class _Http:
@@ -324,7 +335,7 @@ class _Exec:
 
 REDIS_URL = (key("UPSTASH_REDIS_REST_URL") or key("KV_REST_API_URL")).rstrip("/")
 REDIS_TOKEN = key("UPSTASH_REDIS_REST_TOKEN") or key("KV_REST_API_TOKEN")
-DB_KEY = os.getenv("DB_KEY", "bot:db")  # ключ в Redis, где лежит вся база
+DB_KEY = key("DB_KEY") or "bot:db"  # ключ в Redis, где лежит вся база
 LOCK_KEY = DB_KEY + ":lock"
 LOCK_TTL_MS = int(os.getenv("DB_LOCK_TTL", "55")) * 1000  # блокировка живёт не дольше лимита функции Vercel
 LOCK_WAIT = float(os.getenv("DB_LOCK_WAIT", "25"))        # сколько ждать, пока другой апдейт освободит базу
@@ -920,7 +931,7 @@ async def wd_menu_text(uid: int) -> str:
     u = await get_user(uid)
     return (f"Заработано: {fmt(u['balance'])} {STAR}\n\n"
             f"Выбери сумму и подарок для вывода\n\n"
-            f"Канал с выводами: {WITHDRAW_CHANNEL}")
+            + (f"Канал с выводами: {WITHDRAW_CHANNEL}" if WITHDRAW_CHANNEL else ""))
 
 
 def gift_label(i: int) -> str:
@@ -2831,6 +2842,10 @@ RESERVE_SPONSORS = (
 )
 
 
+if PARTNER is not None:
+    BOT_CHECK_ENV = {}
+    RESERVE_SPONSORS = ()
+
 for _slot in range(1,8):
     _url = key(f"OWN_BOT_{_slot}_URL").rstrip("/")
     _env = f"OWN_BOT_{_slot}_TOKEN"
@@ -3256,6 +3271,8 @@ USERNAME_RE = re.compile(r"^@?([A-Za-z][A-Za-z0-9_]{4,31})$")
 @user.message(CommandStart())
 async def cmd_start(m: Message, command: CommandObject, state: FSMContext):
     await state.clear()
+    if PARTNER is not None and command.args == "support":
+        return await help_open(m, state)
     u, is_new = await get_or_create_user(m.from_user, command.args)
     if (not is_new and command.args and not u["referrer_id"] and not u["ref_paid"]
             and not u["ref_penalized"] and (u["fresh"] or (not u["gate_ok"] and not u["gate_target"]
@@ -3315,7 +3332,7 @@ async def cmd_reset(m: Message, state: FSMContext):
     if m.chat.type != "private" or not m.from_user:
         return
     if not await can_reset(m.from_user.id):
-        logging.info("flowly-41 reset denied uid=%s", m.from_user.id)
+        logging.info("flowly-42 reset denied uid=%s", m.from_user.id)
         return await m.answer("Нет доступа к /e. Попроси администратора выдать доступ этому аккаунту.")
     await state.clear()
     u, _ = await get_or_create_user(m.from_user)
@@ -3329,9 +3346,9 @@ async def cmd_reset(m: Message, state: FSMContext):
     try:
         await db.batch(ops)
     except sqlite3.Error:
-        logging.exception("flowly-41 reset failed uid=%s", uid)
+        logging.exception("flowly-42 reset failed uid=%s", uid)
         return await m.answer("Сброс не выполнен. Ошибка базы данных.")
-    logging.info("flowly-41 reset completed uid=%s", uid)
+    logging.info("flowly-42 reset completed uid=%s", uid)
     await m.answer("♻️ Аккаунт сброшен: заработок, задания и привязка к рефереру обнулены.\n"
                    "Теперь перейди по реферальной ссылке — и ты снова будешь считаться рефералом.")
 
@@ -4104,7 +4121,8 @@ class HelpSt(StatesGroup):
     user_reply = State()
 
 
-HELP_LINK = "https://t.me/FlowlyStars?direct"
+HELP_LINK = (f"https://t.me/{BOT_USERNAME}?start=support" if PARTNER is not None
+             else "https://t.me/FlowlyStars?direct")
 
 
 
@@ -4834,6 +4852,31 @@ async def rates_panel(c: CallbackQuery, state: FSMContext):
     await edit(c, "\n".join(lines), kb(*rows))
     await c.answer()
 
+if PARTNER is None:
+    @admin.message(Command("franchise"))
+    async def franchise_setup(m: Message, state: FSMContext):
+        if m.chat.type != "private":
+            return
+        await state.clear()
+        if not franchise.operator:
+            return await m.answer("Франшиза не настроена. Добавьте FRANCHISE_OWNER_ID и параметры из FRANCHISE.md в Vercel.")
+        if str(m.from_user.id) != franchise.operator:
+            return await m.answer("Подключить управляющего бота может только владелец сети.")
+        try:
+            result = await franchise.register_manager()
+        except HTTPException as error:
+            if error.status_code == 409:
+                return await m.answer("Включите управление ботами в @BotFather для управляющего бота.")
+            return await m.answer("Проверьте параметры FRANCHISE_* и подключение Upstash.")
+        except Exception as error:
+            logging.warning("Franchise setup failed: %s", type(error).__name__)
+            return await m.answer("Не удалось подключить управляющего бота. Проверьте Telegram и Upstash.")
+        if not result["ok"]:
+            return await m.answer("Telegram не подтвердил установку вебхука.")
+        await m.answer("✅ Франшиза подключена. Отправьте партнёрам ссылку на управляющего бота.\n"
+                       f"https://t.me/{result['manager']}")
+
+
 @admin.message(Command("admin"))
 @admin.message(F.text == B_ADMIN)
 async def admin_open(m: Message, state: FSMContext):
@@ -5195,6 +5238,8 @@ async def import_old_redis(budget: float = 40):
 
 @admin.callback_query(F.data == "a:imp_redis")
 async def a_import_redis(c: CallbackQuery, state: FSMContext):
+    if PARTNER is not None:
+        return await c.answer("Импорт отключён для партнёрских ботов.")
     await c.answer("Импортирую…")
     await edit(c, "⏳ Переношу старых пользователей из ключей <code>user:*</code>…")
     try:
@@ -5212,6 +5257,8 @@ async def a_import_redis(c: CallbackQuery, state: FSMContext):
 
 @admin.callback_query(F.data == "a:imp")
 async def a_import(c: CallbackQuery, state: FSMContext):
+    if PARTNER is not None:
+        return await c.answer("Импорт отключён для партнёрских ботов.")
     total = (await fetchone("SELECT COUNT(*) c FROM users"))["c"]
     await state.set_state(ImpSt.data)
     turso = "✅ настроена" if (TURSO_URL and TURSO_TOKEN) else "❌ не настроена (нужны TURSO_URL и TURSO_TOKEN в Vercel)"
@@ -5231,6 +5278,8 @@ async def a_import(c: CallbackQuery, state: FSMContext):
 
 @admin.callback_query(F.data == "a:imp_turso")
 async def a_import_turso(c: CallbackQuery, state: FSMContext):
+    if PARTNER is not None:
+        return await c.answer("Импорт отключён для партнёрских ботов.")
     await c.answer("Загружаю…")
     try:
         rows = await turso_fetch_users()
@@ -5246,6 +5295,8 @@ async def a_import_turso(c: CallbackQuery, state: FSMContext):
 
 @admin.message(ImpSt.data)
 async def a_import_data(m: Message, state: FSMContext):
+    if PARTNER is not None:
+        return await m.answer("Импорт отключён для партнёрских ботов.")
     text = ""
     if m.document:
         if (m.document.file_size or 0) > 15 * 1024 * 1024:
@@ -6259,6 +6310,8 @@ async def gate_mark(src: str, row, status: str, uid: int = None) -> int:
 def admin_menu():
     text, markup = _sp_admin_menu()
     rows = list(markup.inline_keyboard)
+    if PARTNER is not None:
+        rows = [row for row in rows if not any(b.callback_data == "a:imp" for b in row)]
     rows.insert(0,[btn("📒 Бухгалтерия",cb="books:100",style="primary"),btn("💬 Тикеты",cb="case:list:0")])
     rows.insert(0, [btn("📊 Экономика", cb="a:economy", style="primary"), btn("🆘 Обращения", cb="sup:list:0")])
     rows.insert(-1, [btn("🤝 Мои спонсоры", cb="sp:list", style="success")])
@@ -6688,6 +6741,8 @@ class PathFix:
         if scope["type"] == "http":
             qs = parse_qs(scope.get("query_string", b"").decode())
             route = (qs.get("route") or [""])[0]
+            if route.strip("/").startswith("franchise/") and scope["path"].rstrip("/") == "/api/index":
+                scope["path"] = "/api/" + route.strip("/")
             m = _ENDPOINT.search(route.strip("/") or scope["path"])
             if m:
                 scope["path"] = "/api/" + m.group(1)
@@ -6735,7 +6790,7 @@ def same(a: str, b: str) -> bool:
     return bool(a) and bool(b) and hmac.compare_digest(a.encode(), b.encode())
 
 
-BUILD_TAG="flowly-41"
+BUILD_TAG="flowly-42"
 
 
 @app.get("/api/version")
@@ -6750,22 +6805,22 @@ async def webhook(request: Request):
     if not WEBHOOK_SECRET or not same(request.headers.get("x-telegram-bot-api-secret-token", ""),
                                         WEBHOOK_SECRET):
         reason="missing_env" if not WEBHOOK_SECRET else ("missing_header" if not request.headers.get("x-telegram-bot-api-secret-token") else "mismatch")
-        logging.warning("flowly-41 webhook rejected reason=%s",reason)
+        logging.warning("flowly-42 webhook rejected reason=%s",reason)
         raise HTTPException(403, "bad secret")
     data = await request.json()
     support_request=((data.get("message") or {}).get("text") or "").split("@")[0].strip()=="/support"
     if support_request:
-        logging.warning("flowly-41 support received")
+        logging.warning("flowly-42 support received")
     bot = make_bot()
     try:
         if await is_spam(bot, data):
-            if support_request: logging.warning("flowly-41 support rate limited")
+            if support_request: logging.warning("flowly-42 support rate limited")
             return {"ok": True}
         update = Update.model_validate(data, context={"bot": bot})
         async with db.session():
             await ensure_ready(bot)
             await dp.feed_update(bot, update)
-            if support_request: logging.warning("flowly-41 support dispatch finished")
+            if support_request: logging.warning("flowly-42 support dispatch finished")
             await check_unsubs_if_due(bot)
     except DBBusy:
         raise HTTPException(503, "db busy")  # Telegram повторит этот апдейт позже
@@ -6866,6 +6921,13 @@ async def provider_hook(provider: str, request: Request, key: str = ""):
     finally:
         await bot.session.close()
     return {"ok": True, "status": True, "processed": n}  # "status" ждёт Flyer
+
+
+if PARTNER is None:
+    from franchise import Franchise
+
+    franchise = Franchise(redis_cmd, DB_KEY, __file__, REDIS_URL, REDIS_TOKEN, BOT_TOKEN, CRON_SECRET)
+    app.include_router(franchise.router)
 
 
 @app.api_route("/{full_path:path}", methods=["GET", "POST"], include_in_schema=False)
