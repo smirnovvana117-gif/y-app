@@ -1,6 +1,6 @@
 import sqlite3
 import unittest
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, patch
 
 from aiogram.types import User
 from httpx import ASGITransport, AsyncClient
@@ -107,3 +107,79 @@ class BotTests(unittest.IsolatedAsyncioTestCase):
                             "VALUES(2,?,'done',1,10400)", (i,))
         await index.finish_gate(self.bot, 2)
         self.assertEqual((await index.get_user(1))["balance"], 3)
+
+    async def test_captcha_before_menu_and_no_automatic_task(self):
+        tg = User(id=2, first_name="B", is_bot=False)
+        self.assertTrue(await index.gate_show(self.bot, tg, 2))
+        self.assertIn("Проверка", self.bot.send_message.await_args.args[1])
+        message = AsyncMock()
+        await index.enter_bot(message, tg)
+        message.answer.assert_not_awaited()
+        await index.run("UPDATE users SET cap_ok=1,gate_ok=1 WHERE id=2")
+        with patch.object(index, "send_task") as task:
+            await index.enter_bot(message, tg)
+            task.assert_not_awaited()
+        self.assertIsInstance(message.answer.await_args_list[0].kwargs["reply_markup"], index.ReplyKeyboardMarkup)
+
+    async def test_seven_sponsors_reduced_notice(self):
+        await index.run("UPDATE users SET gate_target=7,username='Example' WHERE id=2")
+        await self.subscribe(7)
+        await index.finish_gate(self.bot, 2)
+        text = self.bot.send_message.await_args.args[1]
+        self.assertIn("Реферал попал под подозрение", text)
+        self.assertIn("@Example", text)
+        self.assertIn("<b>1</b> ⭐", text)
+        self.assertIn(index.HELP_LINK, text)
+
+    async def test_seven_mixed_subscriptions(self):
+        await index.run("UPDATE users SET gate_target=7 WHERE id=2")
+        for i in range(5):
+            await index.run("INSERT INTO tgrass_tasks(user_id,offer_id,status,from_gate,net_units) "
+                            "VALUES(2,?,'done',1,6000)", (i,))
+        self.assertFalse(await index.finish_gate(self.bot, 2))
+        await self.subscribe(2)
+        self.assertTrue(await index.finish_gate(self.bot, 2))
+        self.assertIn("<b>1.5</b> ⭐", self.bot.send_message.await_args.args[1])
+        self.assertEqual((await index.get_user(1))["balance"], 1.5)
+
+    async def test_exhausted_verified(self):
+        await index.run("UPDATE users SET gate_target=7 WHERE id=2")
+        await self.subscribe(6)
+        await index.finish_gate(self.bot, 2, exhausted=True)
+        self.assertEqual((await index.get_user(1))["balance"], 1)
+
+    async def test_empty_gate(self):
+        await index.finish_gate(self.bot, 2, exhausted=True)
+        self.assertEqual((await index.get_user(1))["balance"], 0)
+
+    async def test_only_shown_tasks_pay(self):
+        await index.run("UPDATE users SET gate_target=5,cap_ok=1 WHERE id=2")
+        await self.subscribe(4)
+        for i, url in enumerate(("sponsor", "sponsor?start=test", "newtask")):
+            await index.run("INSERT INTO tgrass_tasks(user_id,offer_id,link,kind) VALUES(2,?,?,'bot')",
+                            (i, "https://t.me/" + url))
+        gate, duplicate, job = await index.fetchall("SELECT * FROM tgrass_tasks ORDER BY id")
+        await index.gate_mark("tgrass", gate, "done", 2)
+        await index.finish_gate(self.bot, 2)
+        self.assertIn("подписался на спонсоров!", self.bot.send_message.await_args.args[1])
+        self.assertIn("+1 ⭐", self.bot.send_message.await_args.args[1])
+        self.assertIsNone(await index.record_action("tgrass_tasks", duplicate, 2, False))
+        async def check():
+            return await index._auto_complete(self.bot, 2, "tgrass", "tgrass_tasks", job, "")
+        self.assertEqual(await check(), 0)
+        self.assertEqual((await index.get_user(2))["balance"], 0)
+        with patch.object(index, "next_section_task", return_value=("tgrass", job)):
+            await index.send_task(AsyncMock(), 2)
+        self.assertEqual(await check(), 1)
+        self.assertEqual(await check(), 0)
+        self.assertEqual((await index.get_user(2))["balance"], 0.25)
+
+    async def test_old_short_gate_rechecked_once(self):
+        await self.subscribe(6)
+        await index.run("UPDATE users SET gate_target=7,gate_ok=1,gate_job_goal=2,ref_wait=1,ref_due=0 WHERE id=2")
+        await index.run("UPDATE settings SET value='30' WHERE key='schema_v'")
+        for _ in range(2):
+            await index.init_db()
+            await index.pay_pending_refs(self.bot)
+        self.assertEqual((await index.get_user(1))["balance"], 1)
+        self.bot.send_message.assert_awaited_once()
