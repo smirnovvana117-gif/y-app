@@ -108,7 +108,7 @@ class BotTests(unittest.IsolatedAsyncioTestCase):
         await index.finish_gate(self.bot, 2)
         self.assertEqual((await index.get_user(1))["balance"], 3)
 
-    async def test_captcha_before_menu_and_no_automatic_task(self):
+    async def test_captcha_before_menu_and_task(self):
         tg = User(id=2, first_name="B", is_bot=False)
         self.assertTrue(await index.gate_show(self.bot, tg, 2))
         self.assertIn("Проверка", self.bot.send_message.await_args.args[1])
@@ -118,7 +118,7 @@ class BotTests(unittest.IsolatedAsyncioTestCase):
         await index.run("UPDATE users SET cap_ok=1,gate_ok=1 WHERE id=2")
         with patch.object(index, "send_task") as task:
             await index.enter_bot(message, tg)
-            task.assert_not_awaited()
+            task.assert_awaited_once()
         self.assertIsInstance(message.answer.await_args_list[0].kwargs["reply_markup"], index.ReplyKeyboardMarkup)
 
     async def test_seven_sponsors_reduced_notice(self):
@@ -220,3 +220,41 @@ class BotTests(unittest.IsolatedAsyncioTestCase):
                             "VALUES(2,?,'done',1)", (i,))
         await index.finish_gate(self.bot, 2)
         self.assertEqual((await index.get_user(1))["balance"], 3)
+
+    async def test_first_menu_then_start_and_earn(self):
+        tg = User(id=2, first_name="B", is_bot=False)
+        await index.run("UPDATE users SET cap_ok=1 WHERE id=2")
+        await self.subscribe(5)
+        callback = AsyncMock()
+        callback.from_user = tg
+        callback.message.reply_markup = None
+        message = callback.message
+        message.from_user = tg
+        job = dict(id=45, provider="mgram", kind="channel", link="https://t.me/example", mg_quote=130)
+        with patch.object(index, "next_section_task", return_value=("ext", job)):
+            await index.gate_check(callback)
+            first = [call.args[0] for call in message.answer.await_args_list]
+            self.assertEqual(len(first), 4)
+            self.assertIn("Спасибо за подписку!", first[0])
+            self.assertIn("3 дней", first[0])
+            self.assertEqual(first[1], "⭐")
+            self.assertIn("Твоя реферальная ссылка", first[2])
+            self.assertIn("Вознаграждение: +0.25", first[3])
+            self.assertEqual((await index.get_user(2))["balance"], 0)
+            message.answer.reset_mock()
+            await index.cmd_start(message, index.CommandObject(command="start"), AsyncMock())
+            self.assertEqual([x.args[0] for x in message.answer.await_args_list], first[1:])
+            message.answer.reset_mock()
+            await index.earn(message, AsyncMock())
+            self.assertEqual([x.args[0] for x in message.answer.await_args_list], first[2:])
+
+    async def test_no_tasks_earn(self):
+        message = AsyncMock()
+        message.from_user = User(id=2, first_name="B", is_bot=False)
+        await index.run("UPDATE users SET gate_ok=1 WHERE id=2")
+        with patch.object(index, "next_section_task", return_value=(None, None)):
+            await index.earn(message, AsyncMock())
+        texts = [x.args[0] for x in message.answer.await_args_list]
+        self.assertEqual(len(texts), 2)
+        self.assertIn("Твоя реферальная ссылка", texts[0])
+        self.assertIn("доступных заданий нет", texts[1])
