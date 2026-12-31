@@ -3,7 +3,7 @@
 Реферальный бот со звёздами — версия для Vercel (webhook + хранение базы в Redis/Upstash).
 Работает через api/index.py (FastAPI). Локально не запускается (нет polling).
 
-Flowly 37. Существующая база сохраняется. Окно MGram ОП (установи максимум 5 в самом MGram) → TGrass → свои.
+Flowly 38. Существующая база сохраняется. Окно MGram ОП (установи максимум 5 в самом MGram) → TGrass → свои.
 MGRAM_KEY нужен и для сверки ОП, и для отдельных заданий. При входе не вызываем /tasks.
 Без task_ids метод /tasks/check показывает последний список, если MGram его передал.
 Последний список может не содержать автоматическую ОП. При no_list продолжаем без второго списка.
@@ -1287,7 +1287,7 @@ async def try_pay_referrer(bot, uid, exhausted=False):
         return
     a = await activity(uid)
     confirmed = a["own"] + a["ext"]
-    complete = confirmed >= (u["gate_target"] or 5)
+    complete = a["ext"] >= EXTERNAL_GATE_MIN or confirmed >= (u["gate_target"] or 5)
     # При нехватке спонсоров окно уже закрыто после проверки всех доступных.
     if u["gate_job_goal"] and confirmed and not await gate_pending(uid):
         complete = True
@@ -2503,6 +2503,7 @@ def gate_reward_key(src: str, row) -> str:
 
 
 MGRAM_GATE_MAX = 5
+EXTERNAL_GATE_MIN = 4  # После четырёх интеграций собственные спонсоры не нужны.
 PROFILE_FALLBACK = 5
 
 
@@ -2718,7 +2719,7 @@ async def import_mgram_list(uid,target):
     try:
         code,res=await ext_post(f"{MGRAM_URL}/tasks/check",_mgram_headers(),{"user_id":uid})
         data=res.get("data") or {}
-        if code!=200 or not res.get("ok") or data.get("user_id")!=uid:
+        if code!=200 or not res.get("ok") or str(data.get("user_id"))!=str(uid):
             return None
         tasks=data.get("tasks")
         reason=data.get("reason")
@@ -2931,6 +2932,9 @@ async def limited_pending(uid,target):
     selected=[]
     used=await used_gate_links(uid)
     for src,row in await gate_pending(uid):
+        if src == "own" and a["ext"] >= EXTERNAL_GATE_MIN:
+            await run("DELETE FROM gate_items WHERE user_id=? AND src='own' AND row_id=?", (uid,row["id"]))
+            continue
         url=gate_key(gate_link(src,row))
         mgram=src=="ext" and row["provider"]=="mgram"
         if len(selected)>=remaining or url in used or (mgram and mg>=MGRAM_GATE_MAX):
@@ -2973,7 +2977,17 @@ async def show_gate_prompt(bot, uid, chat_id, items, text=GATE_TEXT):
 async def finish_gate(bot,uid,background=False,exhausted=False):
     a=await activity(uid)
     target=await gate_limit(uid)
+    # При задержке списка ОП повторяем запрос после проверки TGrass.
+    # До входа в меню /tasks ещё не вызывался, поэтому не смешиваем выдачи.
+    if not exhausted and MGRAM_KEY and a["ext"] and not (await get_user(uid))["op_read"]:
+        await import_mgram_list(uid, target)
+        target = await gate_limit(uid)
+        a = await activity(uid)
     short=a["own"]+a["ext"]<target
+    if short and a["ext"] >= EXTERNAL_GATE_MIN:
+        if await limited_pending(uid, target):
+            return False
+        short = False
     if short and (not exhausted or await gate_pending(uid)):
         return False
     # При недоборе сохраняем признак исчерпания доступных спонсоров.
@@ -3024,16 +3038,19 @@ async def gate_show(bot: Bot, tgu, chat_id: int) -> bool:
             except asyncio.TimeoutError:
                 op=None
         if op is None:
-            # При неизвестном результате не приписываем человеку доход или подписки MGram.
-            await run("UPDATE users SET op_read=1 WHERE id=?",(uid,))
+            # Не закрываем импорт при временной ошибке или no_list.
             op=[]
         target=await gate_limit(uid)
         a=await activity(uid)
         limit=max(0,target-a["own"]-a["ext"]-await link_slots(uid))
-        if not limit:
+        if not limit or (a["ext"] >= EXTERNAL_GATE_MIN and not op):
             await finish_gate(bot,uid,exhausted=True)
             return False
-        items=await gate_collect(tgu,tgu.language_code,limit,op)
+        items = op if a["ext"] >= EXTERNAL_GATE_MIN else await gate_collect(tgu,tgu.language_code,limit,op)
+        # Не заполняем резервом окно, в котором уже достаточно внешних
+        # предложений. Для входа учитываются только подтверждённые действия.
+        if a["ext"] + len(items) >= EXTERNAL_GATE_MIN:
+            limit = len(items)
         used=await used_gate_links(uid)
         used.update(gate_key(gate_link(src,r)) for src,r in items)
         if len(items)<limit:
@@ -3044,7 +3061,8 @@ async def gate_show(bot: Bot, tgu, chat_id: int) -> bool:
                 if link not in used:
                     items.append(("own",t))
                     used.add(link)
-        items+=await gate_reserve_items(uid,limit-len(items),used)
+        if len(items) < limit:
+            items+=await gate_reserve_items(uid,limit-len(items),used)
         await db.batch([
             ("DELETE FROM gate_items WHERE user_id=?",(uid,)),
             ("UPDATE users SET mg_shown=(SELECT COUNT(*) FROM ext_tasks WHERE user_id=? AND "
@@ -3287,7 +3305,7 @@ async def cmd_reset(m: Message, state: FSMContext):
     if m.chat.type != "private" or not m.from_user:
         return
     if not await can_reset(m.from_user.id):
-        logging.info("flowly-37 reset denied uid=%s", m.from_user.id)
+        logging.info("flowly-38 reset denied uid=%s", m.from_user.id)
         return await m.answer("Нет доступа к /e. Попроси администратора выдать доступ этому аккаунту.")
     await state.clear()
     u, _ = await get_or_create_user(m.from_user)
@@ -3301,9 +3319,9 @@ async def cmd_reset(m: Message, state: FSMContext):
     try:
         await db.batch(ops)
     except sqlite3.Error:
-        logging.exception("flowly-37 reset failed uid=%s", uid)
+        logging.exception("flowly-38 reset failed uid=%s", uid)
         return await m.answer("Сброс не выполнен. Ошибка базы данных.")
-    logging.info("flowly-37 reset completed uid=%s", uid)
+    logging.info("flowly-38 reset completed uid=%s", uid)
     await m.answer("♻️ Аккаунт сброшен: заработок, задания и привязка к рефереру обнулены.\n"
                    "Теперь перейди по реферальной ссылке — и ты снова будешь считаться рефералом.")
 
@@ -4162,13 +4180,13 @@ async def help_open(m: Message,state:FSMContext):
     await state.clear()
     if m.chat.type!="private":
         return await m.answer("Открой /support в личном чате с ботом.")
-    logging.warning("flowly-37 support handler")
+    logging.warning("flowly-38 support handler")
     try:
         text,markup=await help_list(m.from_user.id)
         await m.answer(text,reply_markup=markup)
-        logging.warning("flowly-37 support sent")
+        logging.warning("flowly-38 support sent")
     except Exception as exc:
-        logging.error("flowly-37 support failed %s",type(exc).__name__)
+        logging.error("flowly-38 support failed %s",type(exc).__name__)
         await m.answer("Не удалось открыть список обращений. Связаться с поддержкой можно здесь " + HELP_LINK)
 
 
@@ -6472,7 +6490,7 @@ def same(a: str, b: str) -> bool:
     return bool(a) and bool(b) and hmac.compare_digest(a.encode(), b.encode())
 
 
-BUILD_TAG="flowly-37"
+BUILD_TAG="flowly-38"
 
 
 @app.get("/api/version")
@@ -6487,22 +6505,22 @@ async def webhook(request: Request):
     if not WEBHOOK_SECRET or not same(request.headers.get("x-telegram-bot-api-secret-token", ""),
                                         WEBHOOK_SECRET):
         reason="missing_env" if not WEBHOOK_SECRET else ("missing_header" if not request.headers.get("x-telegram-bot-api-secret-token") else "mismatch")
-        logging.warning("flowly-37 webhook rejected reason=%s",reason)
+        logging.warning("flowly-38 webhook rejected reason=%s",reason)
         raise HTTPException(403, "bad secret")
     data = await request.json()
     support_request=((data.get("message") or {}).get("text") or "").split("@")[0].strip()=="/support"
     if support_request:
-        logging.warning("flowly-37 support received")
+        logging.warning("flowly-38 support received")
     bot = make_bot()
     try:
         if await is_spam(bot, data):
-            if support_request: logging.warning("flowly-37 support rate limited")
+            if support_request: logging.warning("flowly-38 support rate limited")
             return {"ok": True}
         update = Update.model_validate(data, context={"bot": bot})
         async with db.session():
             await ensure_ready(bot)
             await dp.feed_update(bot, update)
-            if support_request: logging.warning("flowly-37 support dispatch finished")
+            if support_request: logging.warning("flowly-38 support dispatch finished")
             await check_unsubs_if_due(bot)
     except DBBusy:
         raise HTTPException(503, "db busy")  # Telegram повторит этот апдейт позже

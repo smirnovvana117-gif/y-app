@@ -136,7 +136,13 @@ class BotTests(unittest.IsolatedAsyncioTestCase):
         for i in range(5):
             await index.run("INSERT INTO tgrass_tasks(user_id,offer_id,status,from_gate,net_units) "
                             "VALUES(2,?,'done',1,6000)", (i,))
+        # Два ещё не проверенных внешних предложения остаются обязательными.
+        for i in (6, 7):
+            await index.run("INSERT INTO tgrass_tasks(user_id,offer_id,link) VALUES(2,?,?)",
+                            (i, f"https://t.me/extra{i}"))
+            await index.run("INSERT INTO gate_items VALUES(2,'tgrass',?)", (i,))
         self.assertFalse(await index.finish_gate(self.bot, 2))
+        await index.run("UPDATE tgrass_tasks SET status='skip' WHERE offer_id IN (6,7)")
         await self.subscribe(2)
         self.assertTrue(await index.finish_gate(self.bot, 2))
         self.assertIn("+3 ⭐", self.bot.send_message.await_args.args[1])
@@ -306,3 +312,76 @@ class BotTests(unittest.IsolatedAsyncioTestCase):
         await index.clear_gate_prompt(self.bot, 2)
         self.bot.edit_message_text.assert_awaited_once_with(
             "Проверка завершена.", chat_id=2, message_id=31, reply_markup=None)
+
+    async def run_mixed_gate(self, delayed=False, unavailable=False):
+        await index.run("UPDATE users SET gate_target=7,cap_ok=1 WHERE id=2")
+        tg = User(id=2, first_name="B", is_bot=False)
+        self.bot.send_message.return_value.message_id = 70
+        missing = (200, {"ok": True, "data": {"user_id": 2, "reason": "no_list"}})
+        completed = (200, {"ok": True, "data": {"user_id": 2, "tasks": [
+            {"id": i, "type": "channel", "link": f"https://t.me/mgram{i}",
+             "status": "completed", "payout": "verifying"} for i in range(1, 4)]}})
+        offers = {"offers": [{"offer_id": i, "link": f"https://t.me/tgrass{i}", "type": "channel"}
+                             for i in range(1, 5)]}
+        calls = 0
+
+        async def check_mgram(*args):
+            nonlocal calls
+            calls += 1
+            return missing if unavailable or (delayed and calls <= 2) else completed
+
+        with patch.object(index, "MGRAM_KEY", "test"), patch.object(index, "TGRASS_KEY", "test"), \
+                patch.object(index, "ext_post", side_effect=check_mgram), \
+                patch.object(index, "tgrass_offers", return_value=offers), \
+                patch.object(index, "tgrass_call", return_value={"status": "subscribed"}), \
+                patch.object(index, "gate_own_items", return_value=[]) as own, \
+                patch.object(index, "gate_reserve_items", return_value=[]) as reserve, \
+                patch.object(index, "send_task"):
+            self.assertTrue(await index.gate_show(self.bot, tg, 2))
+            own.assert_not_awaited()
+            self.assertEqual([src for src, _ in await index.gate_pending(2)], ["tgrass"] * 4)
+            c = AsyncMock()
+            c.bot, c.from_user = self.bot, tg
+            c.message.chat.id, c.message.message_id = 2, 70
+            await index.gate_check(c)
+            own.assert_not_awaited()
+            reserve.assert_not_awaited()
+            self.assertEqual((await index.get_user(2))["gate_ok"], 1)
+            self.assertEqual((await index.activity(2))["ext"], 4 if unavailable else 7)
+            self.assertEqual((await index.get_user(1))["balance"], 1.5 if unavailable else 3)
+            self.assertEqual((await index.get_user(2))["balance"], 0)
+
+    async def test_mgram_three_tgrass_four(self):
+        await self.run_mixed_gate()
+
+    async def test_delayed_mgram_three_tgrass_four(self):
+        await self.run_mixed_gate(delayed=True)
+
+    async def test_unavailable_mgram_four_confirmed(self):
+        await self.run_mixed_gate(unavailable=True)
+
+    async def test_old_own_prompts_after_four_integrations(self):
+        await index.run("UPDATE users SET gate_target=7,cap_ok=1,op_read=1 WHERE id=2")
+        for i in range(4):
+            await index.run("INSERT INTO tgrass_tasks(user_id,offer_id,status,from_gate) "
+                            "VALUES(2,?,'done',1)", (i,))
+        for i in range(1, 4):
+            await index.run("INSERT INTO tasks(id,kind,url,chat_id,gate) VALUES(?,'channel',?,?,1)",
+                            (i, f"https://t.me/extra{i}", f"@extra{i}"))
+            await index.run("INSERT INTO gate_items VALUES(2,'own',?)", (i,))
+        self.assertEqual(len(await index.gate_pending(2)), 3)
+        await index.check_background_gate(self.bot, 2)
+        self.assertEqual((await index.get_user(2))["gate_ok"], 1)
+        self.assertEqual(await index.gate_pending(2), [])
+        self.assertEqual((await index.activity(2))["own"], 0)
+
+    async def test_three_integrations_still_need_pending_sponsor(self):
+        await index.run("UPDATE users SET gate_target=7,cap_ok=1,op_read=1 WHERE id=2")
+        for i in range(3):
+            await index.run("INSERT INTO tgrass_tasks(user_id,offer_id,status,from_gate) "
+                            "VALUES(2,?,'done',1)", (i,))
+        await index.run("INSERT INTO tasks(id,kind,url,chat_id,gate) "
+                        "VALUES(1,'channel','https://t.me/extra1','@extra1',1)")
+        await index.run("INSERT INTO gate_items VALUES(2,'own',1)")
+        self.assertEqual(len(await index.limited_pending(2, 7)), 1)
+        self.assertFalse(await index.finish_gate(self.bot, 2))
