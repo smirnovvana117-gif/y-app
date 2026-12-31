@@ -120,6 +120,38 @@ class SupportTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(button.url, index.POLICY_URL)
         self.assertIsNone(await index.fetchone("SELECT * FROM support_cases"))
 
+    async def test_admin_reset_previews_policy_then_requires_acceptance(self):
+        uid = self.admin
+        await index.get_or_create_user(User(id=uid, first_name="Admin", is_bot=False))
+        await index.run("UPDATE users SET gate_ok=1,policy_at=CURRENT_TIMESTAMP WHERE id=?", (uid,))
+        reset = await self.send(uid, "/e")
+        preview = reset[-1].reply_markup.inline_keyboard[0][0]
+        self.assertEqual(preview.text, "📄 Посмотреть правила")
+        calls = await self.send(uid, click=preview.callback_data)
+        self.assertIn(index.POLICY_TEXT, calls[-1].text)
+        self.assertEqual(calls[-1].reply_markup.inline_keyboard[0][0].url, index.POLICY_URL)
+        await self.send(uid, click="gate:accept")
+        row = await index.get_user(uid)
+        self.assertEqual(row["gate_ok"], 0)
+        self.assertIsNone(row["policy_at"])
+        self.api.return_value = AsyncMock(message_id=55)
+        with patch.object(index, "check_profile_bonus", return_value=False), \
+                patch.object(index, "import_mgram_list", return_value=[]), \
+                patch.object(index, "gate_collect", return_value=[]), \
+                patch.object(index, "gate_own_items", return_value=[]), \
+                patch.object(index, "gate_reserve_items", return_value=[]):
+            start = await self.send(uid, "/start")
+        self.assertEqual(start[-1].text, index.POLICY_TEXT)
+        button = start[-1].reply_markup.inline_keyboard[0][0]
+        self.assertEqual(button.text, "✅ Принимаю и согласен")
+        with patch.object(index, "send_task") as task:
+            await self.send(uid, click=button.callback_data, message_id=55)
+            task.assert_awaited_once()
+        profile = await self.send(uid, index.B_PROFILE)
+        self.assertIn("Ваш профиль", profile[-1].text)
+        link = profile[-1].reply_markup.inline_keyboard[0][0]
+        self.assertEqual((link.text, link.url), ("📄 Полит.конф", index.POLICY_URL))
+
     async def test_policy_blocks_old_keyboard_and_stale_buttons(self):
         await index.get_or_create_user(User(id=2, first_name="Test", is_bot=False))
         await self.send(2, click="gate:accept")
