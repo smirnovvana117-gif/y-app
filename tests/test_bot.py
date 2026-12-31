@@ -94,12 +94,12 @@ class BotTests(unittest.IsolatedAsyncioTestCase):
         notice = await index.fetchone("SELECT * FROM notices WHERE recipient=1")
         self.assertEqual(notice["attempts"], 1)
 
-    async def test_low_revenue(self):
+    async def test_one_integration_four_own(self):
         await self.subscribe(4)
         await index.run("INSERT INTO ext_tasks(user_id,provider,ext_id,status,from_gate,net_units) "
                         "VALUES(2,'mgram','1','done',1,800)")
         await index.finish_gate(self.bot, 2)
-        self.assertEqual((await index.get_user(1))["balance"], 1)
+        self.assertEqual((await index.get_user(1))["balance"], 1.5)
 
     async def test_maximum_reward(self):
         for i in range(5):
@@ -139,8 +139,8 @@ class BotTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(await index.finish_gate(self.bot, 2))
         await self.subscribe(2)
         self.assertTrue(await index.finish_gate(self.bot, 2))
-        self.assertIn("<b>1.5</b> ⭐", self.bot.send_message.await_args.args[1])
-        self.assertEqual((await index.get_user(1))["balance"], 1.5)
+        self.assertIn("+3 ⭐", self.bot.send_message.await_args.args[1])
+        self.assertEqual((await index.get_user(1))["balance"], 3)
 
     async def test_exhausted_verified(self):
         await index.run("UPDATE users SET gate_target=7 WHERE id=2")
@@ -162,7 +162,7 @@ class BotTests(unittest.IsolatedAsyncioTestCase):
         await index.gate_mark("tgrass", gate, "done", 2)
         await index.finish_gate(self.bot, 2)
         self.assertIn("подписался на спонсоров!", self.bot.send_message.await_args.args[1])
-        self.assertIn("+1 ⭐", self.bot.send_message.await_args.args[1])
+        self.assertIn("+1.5 ⭐", self.bot.send_message.await_args.args[1])
         self.assertIsNone(await index.record_action("tgrass_tasks", duplicate, 2, False))
         async def check():
             return await index._auto_complete(self.bot, 2, "tgrass", "tgrass_tasks", job, "")
@@ -183,3 +183,40 @@ class BotTests(unittest.IsolatedAsyncioTestCase):
             await index.pay_pending_refs(self.bot)
         self.assertEqual((await index.get_user(1))["balance"], 1)
         self.bot.send_message.assert_awaited_once()
+
+    async def test_three_integrations_three_own(self):
+        await index.run("UPDATE users SET gate_target=7 WHERE id=2")
+        await self.subscribe(3)
+        for i in range(3):
+            await index.run("INSERT INTO tgrass_tasks(user_id,offer_id,status,from_gate,net_units) "
+                            "VALUES(2,?,'done',1,10400)", (i,))
+        await index.finish_gate(self.bot, 2, exhausted=True)
+        self.assertEqual((await index.get_user(1))["balance"], 1.5)
+        self.assertIn("<b>1.5</b> ⭐", self.bot.send_message.await_args.args[1])
+
+    async def test_five_integrations_before_settlement(self):
+        for i in range(5):
+            await index.run("INSERT INTO ext_tasks(user_id,provider,ext_id,status,from_gate,net_units,mg_payout) "
+                            "VALUES(2,'mgram',?,'done',1,0,'verifying')", (str(i),))
+        await index.finish_gate(self.bot, 2)
+        await index.try_pay_referrer(self.bot, 2)
+        self.assertEqual((await index.get_user(1))["balance"], 3)
+        self.bot.send_message.assert_awaited_once()
+
+    def test_sponsor_break_even(self):
+        # 3 × 104 + 3 × 30 = 402 копейки.
+        for cost, expected in ((133, 300), (134, 300), (135, 150)):
+            with self.subTest(cost=cost):
+                self.assertEqual(index.sponsor_bonus_cents(3, 3, cost), expected)
+        self.assertEqual(index.sponsor_bonus_cents(4, 1, 155), 150)
+        self.assertEqual(index.sponsor_bonus_cents(5, 0, 155), 300)
+        self.assertEqual(index.sponsor_bonus_cents(0, 7, 50), 100)
+
+    async def test_configured_star_cost(self):
+        await index.run("UPDATE settings SET value='1.48' WHERE key='star_cost'")
+        await self.subscribe(1)
+        for i in range(4):
+            await index.run("INSERT INTO tgrass_tasks(user_id,offer_id,status,from_gate) "
+                            "VALUES(2,?,'done',1)", (i,))
+        await index.finish_gate(self.bot, 2)
+        self.assertEqual((await index.get_user(1))["balance"], 3)
