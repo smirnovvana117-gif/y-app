@@ -3,7 +3,7 @@
 Реферальный бот со звёздами — версия для Vercel (webhook + хранение базы в Redis/Upstash).
 Работает через api/index.py (FastAPI). Локально не запускается (нет polling).
 
-Flowly 38. Существующая база сохраняется. Окно MGram ОП (установи максимум 5 в самом MGram) → TGrass → свои.
+Flowly 39. Существующая база сохраняется. Окно MGram ОП (установи максимум 5 в самом MGram) → TGrass → свои.
 MGRAM_KEY нужен и для сверки ОП, и для отдельных заданий. При входе не вызываем /tasks.
 Без task_ids метод /tasks/check показывает последний список, если MGram его передал.
 Последний список может не содержать автоматическую ОП. При no_list продолжаем без второго списка.
@@ -219,7 +219,9 @@ MEDALS = [
 
 # ============================== КНОПКИ ==============================
 B_EARN = "⭐ Заработать звёзды"
-B_TASK = "💎 Задание"
+B_TASK = "💎 Задания"
+B_STARS = "⭐ Мои звёзды"
+HELP_MENU = "🆘 Поддержка"
 B_WD = "🎁 Вывести звёзды"
 B_PROFILE = "👤 Профиль"
 B_TOP = "🏆 Топ"
@@ -248,12 +250,12 @@ def kb(*rows) -> InlineKeyboardMarkup:
 def main_kb(uid: int) -> ReplyKeyboardMarkup:
     rows = [
         [KeyboardButton(text=B_EARN), KeyboardButton(text=B_TASK)],
-        [KeyboardButton(text=B_WD)],
         [KeyboardButton(text=B_PROFILE), KeyboardButton(text=B_TOP)],
-        [KeyboardButton(text=B_PROMO)],
+        [KeyboardButton(text=B_WD), KeyboardButton(text=B_PROMO)],
+        [KeyboardButton(text=B_STARS), KeyboardButton(text=HELP_MENU)],
     ]
     if uid in ADMIN_IDS:
-        rows.append([KeyboardButton(text=B_ADMIN)])
+        rows.append([KeyboardButton(text=B_ADMIN), KeyboardButton(text="/tickets")])
     return ReplyKeyboardMarkup(
         keyboard=rows,
         resize_keyboard=True,
@@ -548,6 +550,13 @@ async def init_db():
     CREATE INDEX IF NOT EXISTS penalty_user_idx ON penalty_log(user_id,reason);
     CREATE TABLE IF NOT EXISTS withdrawal_posts(
         wid INTEGER,chat_id INTEGER,msg_id INTEGER,PRIMARY KEY(wid,chat_id,msg_id));
+    CREATE TABLE IF NOT EXISTS support_cases(
+        id INTEGER PRIMARY KEY AUTOINCREMENT, owner INTEGER NOT NULL, topic TEXT NOT NULL,
+        created_at TEXT NOT NULL, active INTEGER NOT NULL DEFAULT 1);
+    CREATE INDEX IF NOT EXISTS support_owner ON support_cases(owner,id);
+    CREATE TABLE IF NOT EXISTS support_posts(
+        id INTEGER PRIMARY KEY AUTOINCREMENT, ticket INTEGER NOT NULL, staff INTEGER NOT NULL, content TEXT NOT NULL);
+    CREATE INDEX IF NOT EXISTS support_history ON support_posts(ticket,id);
     CREATE TABLE IF NOT EXISTS tickets(
         id INTEGER PRIMARY KEY AUTOINCREMENT, owner INTEGER NOT NULL, ref_id INTEGER NOT NULL,
         original REAL NOT NULL, created_at TEXT NOT NULL, status TEXT DEFAULT 'open',
@@ -3162,9 +3171,11 @@ class GateMiddleware(BaseMiddleware):
             return await handler(event, data)
         if isinstance(event, Message):
             cmd = ((event.text or "").split() or [""])[0].split("@")[0]
-            if cmd.lower() in ("/start", "/e", "/n", "/support") or event.text==HELP_MENU:
+            if (cmd.lower() in ("/start", "/e", "/n", "/support", "/refhelp", "/tickets")
+                    or event.text in (HELP_MENU, "💬 Поддержка")
+                    or data.get("raw_state") in SupportSt.__all_states_names__):
                 return await handler(event, data)
-        if isinstance(event, CallbackQuery) and (event.data or "").startswith(("gate:","help:")):
+        if isinstance(event, CallbackQuery) and (event.data or "").startswith(("gate:","help:","sup:")):
             return await handler(event, data)
         row = await fetchone("SELECT gate_ok FROM users WHERE id=?", (tg.id,))
         if row is None:
@@ -3305,7 +3316,7 @@ async def cmd_reset(m: Message, state: FSMContext):
     if m.chat.type != "private" or not m.from_user:
         return
     if not await can_reset(m.from_user.id):
-        logging.info("flowly-38 reset denied uid=%s", m.from_user.id)
+        logging.info("flowly-39 reset denied uid=%s", m.from_user.id)
         return await m.answer("Нет доступа к /e. Попроси администратора выдать доступ этому аккаунту.")
     await state.clear()
     u, _ = await get_or_create_user(m.from_user)
@@ -3319,9 +3330,9 @@ async def cmd_reset(m: Message, state: FSMContext):
     try:
         await db.batch(ops)
     except sqlite3.Error:
-        logging.exception("flowly-38 reset failed uid=%s", uid)
+        logging.exception("flowly-39 reset failed uid=%s", uid)
         return await m.answer("Сброс не выполнен. Ошибка базы данных.")
-    logging.info("flowly-38 reset completed uid=%s", uid)
+    logging.info("flowly-39 reset completed uid=%s", uid)
     await m.answer("♻️ Аккаунт сброшен: заработок, задания и привязка к рефереру обнулены.\n"
                    "Теперь перейди по реферальной ссылке — и ты снова будешь считаться рефералом.")
 
@@ -3389,7 +3400,7 @@ async def earn(m: Message, state: FSMContext):
     await show_earnings(m, m.from_user, u)
 
 
-@user.message(F.text == B_TASK)
+@user.message(F.text.in_({B_TASK, "💎 Задание"}))
 async def task_btn(m: Message, state: FSMContext):
     await state.clear()
     await get_or_create_user(m.from_user)
@@ -3723,6 +3734,14 @@ async def gate_check(c: CallbackQuery):
 
 
 # ---------- Профиль / Топ ----------
+@user.message(F.text == B_STARS)
+async def my_stars(m: Message, state: FSMContext):
+    await state.clear()
+    u, _ = await get_or_create_user(m.from_user)
+    await m.answer(f"{STAR} <b>Мои звёзды</b>\n\nДоступно: {fmt(u['balance'])} ⭐\n"
+                   f"Заработано: {fmt(u['earned'])} ⭐\nВыведено: {fmt(u['withdrawn'])} ⭐")
+
+
 @user.message(F.text == B_PROFILE)
 async def profile(m: Message, state: FSMContext):
     await state.clear()
@@ -4095,7 +4114,7 @@ class HelpSt(StatesGroup):
 
 
 HELP_LINK = "https://t.me/FlowlyStars?direct"
-HELP_MENU = "💬 Поддержка"
+
 
 
 def help_button(rid):
@@ -4174,20 +4193,214 @@ async def send_case(bot,tid,staff):
             logging.warning("Не доставлено уведомление тикета %s",tid)
 
 
-@user.message(Command("support"))
-@user.message(F.text==HELP_MENU)
-async def help_open(m: Message,state:FSMContext):
-    await state.clear()
-    if m.chat.type!="private":
-        return await m.answer("Открой /support в личном чате с ботом.")
-    logging.warning("flowly-38 support handler")
+class SupportSt(StatesGroup):
+    question = State()
+    details = State()
+    reply = State()
+
+
+SUPPORT_TOPICS = {
+    "payment": ("$ Оплата и возврат", "5992430854909989581"),
+    "idea": ("Что добавить", "5884479287171485878"),
+    "other": ("Другой вопрос", "5994297722574737553"),
+}
+SUP_CHAT = pe("5789724345752358924", "💬")
+SUP_TIME = pe("5983150113483134607", "⏰")
+SUP_PEN = pe("6039779802741739617", "✏️")
+SUP_FAST = pe("5884428842780594914", "⚡")
+
+
+async def support_answer(m, text, markup=None):
     try:
-        text,markup=await help_list(m.from_user.id)
-        await m.answer(text,reply_markup=markup)
-        logging.warning("flowly-38 support sent")
-    except Exception as exc:
-        logging.error("flowly-38 support failed %s",type(exc).__name__)
-        await m.answer("Не удалось открыть список обращений. Связаться с поддержкой можно здесь " + HELP_LINK)
+        await m.answer(text, reply_markup=markup)
+    except TelegramBadRequest:
+        # Telegram может ограничить премиум-эмодзи для бота.
+        if markup:
+            markup = kb(*[[b.model_copy(update={"icon_custom_emoji_id": None}) for b in row]
+                          for row in markup.inline_keyboard])
+        await m.answer(re.sub(r"</?tg-emoji[^>]*>", "", text), reply_markup=markup)
+
+
+@user.message(Command("support"))
+@user.message(F.text.in_({HELP_MENU, "💬 Поддержка"}))
+async def help_open(m: Message, state: FSMContext):
+    await state.clear()
+    if m.chat.type != "private":
+        return await m.answer("Открой /support в личном чате с ботом.")
+    rows = [[InlineKeyboardButton(text=label, icon_custom_emoji_id=icon,
+                                  callback_data=f"sup:topic:{key}", style="primary")]
+            for key, (label, icon) in SUPPORT_TOPICS.items()]
+    await support_answer(m, f"{SUP_CHAT} <b>Поддержка</b>\n\n"
+        f"{SUP_TIME} Операторы на связи: 12:00–22:00 МСК\n"
+        f"{SUP_FAST} Отвечаем в среднем за 5–10 минут\n\n"
+        "Выберите, с чем нужна помощь. Передадим вопрос оператору.\n"
+        "Мои обращения — /tickets\nСпоры о начислениях — /refhelp", kb(*rows))
+
+
+@user.message(Command("refhelp"))
+async def referral_help(m: Message, state: FSMContext):
+    await state.clear()
+    if m.chat.type == "private":
+        text, markup = await help_list(m.from_user.id)
+        await m.answer(text, reply_markup=markup)
+
+
+def support_part(m):
+    body = (m.text or m.caption or "").strip()
+    if m.photo:
+        return [body, "photo", m.photo[-1].file_id]
+    if m.document and (m.document.mime_type or "").startswith("image/"):
+        return [body, "document", m.document.file_id]
+    if m.text and body:
+        return [body, None, None]
+    return None
+
+
+async def deliver_support(bot, chat, ticket, staff, posts):
+    tid = ticket["id"]
+    topic = SUPPORT_TOPICS[ticket["topic"]][0]
+    label = "Связаться с автором" if staff else "Ответить оператору"
+    rows = [[btn(label, cb=f"sup:reply:{tid}", style="primary")]]
+    if staff:
+        rows.append([btn("Закрыть обращение", cb=f"sup:close:{tid}", style="danger")])
+    title = f"💬 <b>Обращение #{tid} · {topic}</b>\n{ticket['created_at']}"
+    if staff:
+        title += f"\nАвтор: <code>{ticket['owner']}</code>"
+    await bot.send_message(chat, title, reply_markup=kb(*rows) if ticket["active"] else None)
+    for post in posts:
+        body, kind, file_id = json.loads(post["content"])
+        name = "Оператор" if post["staff"] else "Автор"
+        if body:
+            for start in range(0, len(body), 3500):
+                await bot.send_message(chat, f"{name}: {body[start:start+3500]}", parse_mode=None)
+        if kind == "photo":
+            await bot.send_photo(chat, file_id)
+        elif kind == "document":
+            await bot.send_document(chat, file_id)
+
+
+async def notify_support(bot, tid, staff, first_id):
+    ticket = await fetchone("SELECT * FROM support_cases WHERE id=?", (tid,))
+    posts = await fetchall("SELECT * FROM support_posts WHERE ticket=? AND id>=? ORDER BY id", (tid, first_id))
+    for chat in ADMIN_IDS if staff else [ticket["owner"]]:
+        try:
+            await deliver_support(bot, chat, ticket, staff, posts)
+        except TelegramAPIError:
+            logging.warning("Не доставлено обращение %s, доступно в списке", tid)
+
+
+async def support_inbox(uid, staff, page):
+    where = "active=1" if staff else "owner=?"
+    args = () if staff else (uid,)
+    cases = await fetchall(f"SELECT * FROM support_cases WHERE {where} ORDER BY id DESC LIMIT 9 OFFSET ?",
+                           (*args, page * 8))
+    rows = []
+    for t in cases[:8]:
+        status = "🟢" if t["active"] else "✅"
+        rows.append([btn(f"{status} #{t['id']} · {SUPPORT_TOPICS[t['topic']][0]}", cb=f"sup:view:{t['id']}")])
+    nav = []
+    if page:
+        nav.append(btn("Назад", cb=f"sup:list:{page-1}"))
+    if len(cases) > 8:
+        nav.append(btn("Далее", cb=f"sup:list:{page+1}"))
+    if nav:
+        rows.append(nav)
+    if staff:
+        rows.append(A_BACK)
+    return ("💬 Обращения" if cases else "Обращений пока нет."), kb(*rows) if rows else None
+
+
+@user.message(Command("tickets"))
+async def support_history(m: Message, state: FSMContext):
+    await state.clear()
+    if m.chat.type == "private":
+        uid = m.from_user.id
+        text, markup = await support_inbox(uid, uid in ADMIN_IDS, 0)
+        await m.answer(text, reply_markup=markup)
+
+
+@user.callback_query(F.data.startswith("sup:"))
+async def support_click(c: CallbackQuery, state: FSMContext):
+    if c.message.chat.type != "private":
+        return await c.answer("Откройте личный чат")
+    uid = c.from_user.id
+    staff = uid in ADMIN_IDS
+    _, action, arg = c.data.split(":")
+    await state.clear()
+    if action == "topic" and arg in SUPPORT_TOPICS:
+        await state.set_state(SupportSt.question)
+        await state.update_data(topic=arg)
+        await c.answer()
+        return await support_answer(c.message, f"{SUP_PEN} <b>Опишите вопрос</b>\n\n"
+            "Напишите одним сообщением, что случилось. Можно сразу приложить скриншот — "
+            "оператор увидит всё целиком и ответит без лишних уточнений.")
+    if not arg.isdigit():
+        return await c.answer("Недоступно")
+    tid = int(arg)
+    if action == "list":
+        await c.answer()
+        return await edit(c, *await support_inbox(uid, staff, tid))
+    t = await fetchone("SELECT * FROM support_cases WHERE id=?", (tid,))
+    if not t or (not staff and t["owner"] != uid):
+        return await c.answer("Обращение недоступно")
+    if action == "view":
+        await c.answer()
+        posts = await fetchall("SELECT * FROM support_posts WHERE ticket=? ORDER BY id DESC LIMIT 8", (tid,))
+        return await deliver_support(c.bot, uid, t, staff, reversed(posts))
+    if not t["active"]:
+        return await c.answer("Обращение закрыто")
+    if action == "close" and staff:
+        await run("UPDATE support_cases SET active=0 WHERE id=?", (tid,))
+        await c.answer("Обращение закрыто")
+        await c.message.edit_reply_markup(reply_markup=None)
+        return await c.bot.send_message(t["owner"], f"✅ Обращение #{tid} закрыто.")
+    if action == "reply":
+        await state.set_state(SupportSt.reply)
+        await state.update_data(tid=tid)
+        await c.answer()
+        return await c.message.answer(f"Напишите ответ по обращению #{tid}. Можно приложить скриншот.")
+    await c.answer("Недоступно")
+
+
+@user.message(SupportSt.question)
+@user.message(SupportSt.details)
+@user.message(SupportSt.reply)
+async def support_input(m: Message, state: FSMContext):
+    if m.chat.type != "private":
+        return
+    part = support_part(m)
+    if not part:
+        return await m.answer("Отправьте текст или скриншот.")
+    data = await state.get_data()
+    phase = await state.get_state()
+    uid = m.from_user.id
+    content = json.dumps(part, ensure_ascii=False)
+    if phase == SupportSt.question.state:
+        await state.update_data(question=content)
+        await state.set_state(SupportSt.details)
+        return await support_answer(m, f"{SUP_PEN} Расскажите чуть подробнее — так оператор сможет ответить сразу, без уточнений.")
+    if phase == SupportSt.details.state:
+        ticket, first, _ = await db.batch([
+            ("INSERT INTO support_cases(owner,topic,created_at) VALUES(?,?,?)", (uid, data["topic"], now())),
+            ("INSERT INTO support_posts(ticket,staff,content) VALUES(last_insert_rowid(),0,?)", (data["question"],)),
+            ("INSERT INTO support_posts(ticket,staff,content) SELECT ticket,0,? FROM support_posts "
+             "WHERE id=last_insert_rowid()", (content,))])
+        tid = ticket.lastrowid
+        await state.clear()
+        await notify_support(m.bot, tid, True, first.lastrowid)
+        await support_answer(m, f"{SUP_CHAT} <b>Обращение #{tid} принято</b>\n\n"
+            f"{SUP_TIME} Сейчас очень много обращений, поэтому ответ займёт больше времени, чем обычно. "
+            "Ваше уже сохранено и дойдёт до оператора.\n\nСоздавать новое не нужно.")
+        return
+    tid = data["tid"]
+    staff = uid in ADMIN_IDS
+    post = await run("INSERT INTO support_posts(ticket,staff,content) SELECT id,?,? FROM support_cases "
+                     "WHERE id=? AND active=1 AND (owner=? OR ?=1)", (int(staff),content,tid,uid,int(staff)))
+    await state.clear()
+    if not post.rowcount:
+        return await m.answer("Обращение закрыто или недоступно.")
+    await notify_support(m.bot, tid, not staff, post.lastrowid)
+    await m.answer(f"Ответ сохранён в обращении #{tid}.")
 
 
 @user.callback_query(F.data.startswith("help:"))
@@ -4243,8 +4456,8 @@ async def ticket_create(m:Message,state:FSMContext):
          (uid,now(),rid,uid)),
         ("INSERT INTO ticket_messages(ticket_id,staff,body) SELECT last_insert_rowid(),0,? WHERE changes()=1",(body,))])
     await state.clear()
-    if not cur.rowcount: return await m.answer("Повторная заявка не создана. Проверь /support.")
-    await m.answer(f"✅ Тикет #{cur.lastrowid} принят на рассмотрение. Статус доступен в /support.")
+    if not cur.rowcount: return await m.answer("Повторная заявка не создана. Проверь /refhelp.")
+    await m.answer(f"✅ Тикет #{cur.lastrowid} принят на рассмотрение. Статус доступен в /refhelp.")
     await send_case(m.bot,cur.lastrowid,True)
 
 
@@ -6015,7 +6228,7 @@ def admin_menu():
     text, markup = _sp_admin_menu()
     rows = list(markup.inline_keyboard)
     rows.insert(0,[btn("📒 Бухгалтерия",cb="books:100",style="primary"),btn("💬 Тикеты",cb="case:list:0")])
-    rows.insert(0, [btn("📊 Экономика", cb="a:economy", style="primary")])
+    rows.insert(0, [btn("📊 Экономика", cb="a:economy", style="primary"), btn("🆘 Обращения", cb="sup:list:0")])
     rows.insert(-1, [btn("🤝 Мои спонсоры", cb="sp:list", style="success")])
     return text, kb(*rows)
 
@@ -6456,7 +6669,7 @@ class ResetInputMiddleware(BaseMiddleware):
 
     async def __call__(self, handler, event, data):
         text = event.text or ""
-        menu = (B_EARN, B_TASK, B_WD, B_PROFILE, B_TOP, B_PROMO, B_ADMIN, HELP_MENU)
+        menu = (B_EARN, B_TASK, B_WD, B_PROFILE, B_TOP, B_PROMO, B_ADMIN, HELP_MENU, B_STARS, "💬 Поддержка", "💎 Задание")
         if data.get("raw_state") and (text in menu or text.startswith("/")):
             await data["state"].clear()
             data["raw_state"] = None
@@ -6490,7 +6703,7 @@ def same(a: str, b: str) -> bool:
     return bool(a) and bool(b) and hmac.compare_digest(a.encode(), b.encode())
 
 
-BUILD_TAG="flowly-38"
+BUILD_TAG="flowly-39"
 
 
 @app.get("/api/version")
@@ -6505,22 +6718,22 @@ async def webhook(request: Request):
     if not WEBHOOK_SECRET or not same(request.headers.get("x-telegram-bot-api-secret-token", ""),
                                         WEBHOOK_SECRET):
         reason="missing_env" if not WEBHOOK_SECRET else ("missing_header" if not request.headers.get("x-telegram-bot-api-secret-token") else "mismatch")
-        logging.warning("flowly-38 webhook rejected reason=%s",reason)
+        logging.warning("flowly-39 webhook rejected reason=%s",reason)
         raise HTTPException(403, "bad secret")
     data = await request.json()
     support_request=((data.get("message") or {}).get("text") or "").split("@")[0].strip()=="/support"
     if support_request:
-        logging.warning("flowly-38 support received")
+        logging.warning("flowly-39 support received")
     bot = make_bot()
     try:
         if await is_spam(bot, data):
-            if support_request: logging.warning("flowly-38 support rate limited")
+            if support_request: logging.warning("flowly-39 support rate limited")
             return {"ok": True}
         update = Update.model_validate(data, context={"bot": bot})
         async with db.session():
             await ensure_ready(bot)
             await dp.feed_update(bot, update)
-            if support_request: logging.warning("flowly-38 support dispatch finished")
+            if support_request: logging.warning("flowly-39 support dispatch finished")
             await check_unsubs_if_due(bot)
     except DBBusy:
         raise HTTPException(503, "db busy")  # Telegram повторит этот апдейт позже
