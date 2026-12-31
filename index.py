@@ -3,7 +3,7 @@
 Реферальный бот со звёздами — версия для Vercel (webhook + хранение базы в Redis/Upstash).
 Работает через api/index.py (FastAPI). Локально не запускается (нет polling).
 
-Flowly 40. Существующая база сохраняется. Окно MGram ОП (установи максимум 5 в самом MGram) → TGrass → свои.
+Flowly 41. Существующая база сохраняется. Окно MGram ОП (установи максимум 5 в самом MGram) → TGrass → свои.
 MGRAM_KEY нужен и для сверки ОП, и для отдельных заданий. При входе не вызываем /tasks.
 Без task_ids метод /tasks/check показывает последний список, если MGram его передал.
 Последний список может не содержать автоматическую ОП. При no_list продолжаем без второго списка.
@@ -251,7 +251,7 @@ def main_kb(uid: int) -> ReplyKeyboardMarkup:
         [KeyboardButton(text=B_EARN), KeyboardButton(text=B_TASK)],
         [KeyboardButton(text=B_PROFILE), KeyboardButton(text=B_TOP)],
         [KeyboardButton(text=B_WD), KeyboardButton(text=B_PROMO)],
-        [KeyboardButton(text=HELP_MENU)],
+        [KeyboardButton(text=HELP_MENU, style="danger")],
     ]
     if uid in ADMIN_IDS:
         rows.append([KeyboardButton(text=B_ADMIN)])
@@ -3315,7 +3315,7 @@ async def cmd_reset(m: Message, state: FSMContext):
     if m.chat.type != "private" or not m.from_user:
         return
     if not await can_reset(m.from_user.id):
-        logging.info("flowly-40 reset denied uid=%s", m.from_user.id)
+        logging.info("flowly-41 reset denied uid=%s", m.from_user.id)
         return await m.answer("Нет доступа к /e. Попроси администратора выдать доступ этому аккаунту.")
     await state.clear()
     u, _ = await get_or_create_user(m.from_user)
@@ -3329,9 +3329,9 @@ async def cmd_reset(m: Message, state: FSMContext):
     try:
         await db.batch(ops)
     except sqlite3.Error:
-        logging.exception("flowly-40 reset failed uid=%s", uid)
+        logging.exception("flowly-41 reset failed uid=%s", uid)
         return await m.answer("Сброс не выполнен. Ошибка базы данных.")
-    logging.info("flowly-40 reset completed uid=%s", uid)
+    logging.info("flowly-41 reset completed uid=%s", uid)
     await m.answer("♻️ Аккаунт сброшен: заработок, задания и привязка к рефереру обнулены.\n"
                    "Теперь перейди по реферальной ссылке — и ты снова будешь считаться рефералом.")
 
@@ -4195,6 +4195,11 @@ SUPPORT_TOPICS = {
     "idea": ("Что добавить", "5884479287171485878"),
     "other": ("Другой вопрос", "5994297722574737553"),
 }
+SUPPORT_FALLBACK = {
+    "5992430854909989581": "$ Оплата и возврат",
+    "5884479287171485878": "🎁 Что добавить",
+    "5994297722574737553": "💬 Другой вопрос",
+}
 SUP_CHAT = pe("5789724345752358924", "💬")
 SUP_TIME = pe("5983150113483134607", "⏰")
 SUP_PEN = pe("6039779802741739617", "✏️")
@@ -4207,8 +4212,10 @@ async def support_answer(m, text, markup=None):
     except TelegramBadRequest:
         # Telegram может ограничить премиум-эмодзи для бота.
         if markup:
-            markup = kb(*[[b.model_copy(update={"icon_custom_emoji_id": None}) for b in row]
-                          for row in markup.inline_keyboard])
+            markup = kb(*[[b.model_copy(update={
+                "icon_custom_emoji_id": None,
+                "text": SUPPORT_FALLBACK.get(b.icon_custom_emoji_id, b.text),
+            }) for b in row] for row in markup.inline_keyboard])
         await m.answer(re.sub(r"</?tg-emoji[^>]*>", "", text), reply_markup=markup)
 
 
@@ -4246,7 +4253,28 @@ def support_part(m):
     return None
 
 
-async def deliver_support(bot, chat, ticket, staff, posts):
+async def send_support_summary(bot, chat, title, markup, posts):
+    """Отправляем вопрос, уточнение и кнопки вместе, если позволяет лимит Telegram."""
+    lines = [title]
+    files = []
+    for label, post in zip(("Вопрос", "Подробности"), posts):
+        body, kind, file_id = json.loads(post["content"])
+        if kind:
+            files.append((kind, file_id))
+        lines.append(f"<b>{label}</b>\n{html.escape(body) if body else '📎 Скриншот'}")
+    text = "\n\n".join(lines)
+    if len(text.encode("utf-16-le")) // 2 > (1024 if files else 4096) or len(files) > 1:
+        return False
+    if files:
+        kind, file_id = files[0]
+        send = bot.send_photo if kind == "photo" else bot.send_document
+        await send(chat, file_id, caption=text, reply_markup=markup)
+    else:
+        await bot.send_message(chat, text, reply_markup=markup)
+    return True
+
+
+async def deliver_support(bot, chat, ticket, staff, posts, *, initial=False):
     tid = ticket["id"]
     topic = SUPPORT_TOPICS[ticket["topic"]][0]
     label = "Связаться с автором" if staff else "Ответить оператору"
@@ -4256,7 +4284,14 @@ async def deliver_support(bot, chat, ticket, staff, posts):
     title = f"💬 <b>Обращение #{tid} · {topic}</b>\n{ticket['created_at']}"
     if staff:
         title += f"\nАвтор: <code>{ticket['owner']}</code>"
-    await bot.send_message(chat, title, reply_markup=kb(*rows) if ticket["active"] else None)
+    markup = kb(*rows) if ticket["active"] else None
+    if initial and staff and len(posts) == 2:
+        try:
+            if await send_support_summary(bot, chat, title, markup, posts):
+                return
+        except TelegramBadRequest:
+            logging.warning("Не удалось объединить сообщения обращения %s", tid)
+    await bot.send_message(chat, title, reply_markup=markup)
     for post in posts:
         body, kind, file_id = json.loads(post["content"])
         name = "Оператор" if post["staff"] else "Автор"
@@ -4269,12 +4304,12 @@ async def deliver_support(bot, chat, ticket, staff, posts):
             await bot.send_document(chat, file_id)
 
 
-async def notify_support(bot, tid, staff, first_id):
+async def notify_support(bot, tid, staff, first_id, *, initial=False):
     ticket = await fetchone("SELECT * FROM support_cases WHERE id=?", (tid,))
     posts = await fetchall("SELECT * FROM support_posts WHERE ticket=? AND id>=? ORDER BY id", (tid, first_id))
     for chat in ADMIN_IDS if staff else [ticket["owner"]]:
         try:
-            await deliver_support(bot, chat, ticket, staff, posts)
+            await deliver_support(bot, chat, ticket, staff, posts, initial=initial)
         except TelegramAPIError:
             logging.warning("Не доставлено обращение %s, доступно в списке", tid)
 
@@ -4384,7 +4419,7 @@ async def support_input(m: Message, state: FSMContext):
              "WHERE id=last_insert_rowid()", (content,))])
         tid = ticket.lastrowid
         await state.clear()
-        await notify_support(m.bot, tid, True, first.lastrowid)
+        await notify_support(m.bot, tid, True, first.lastrowid, initial=True)
         await support_answer(m, f"{SUP_CHAT} <b>Обращение #{tid} принято</b>\n\n"
             f"{SUP_TIME} Сейчас очень много обращений, поэтому ответ займёт больше времени, чем обычно. "
             "Ваше уже сохранено и дойдёт до оператора.\n\nСоздавать новое не нужно.")
@@ -6700,7 +6735,7 @@ def same(a: str, b: str) -> bool:
     return bool(a) and bool(b) and hmac.compare_digest(a.encode(), b.encode())
 
 
-BUILD_TAG="flowly-40"
+BUILD_TAG="flowly-41"
 
 
 @app.get("/api/version")
@@ -6715,22 +6750,22 @@ async def webhook(request: Request):
     if not WEBHOOK_SECRET or not same(request.headers.get("x-telegram-bot-api-secret-token", ""),
                                         WEBHOOK_SECRET):
         reason="missing_env" if not WEBHOOK_SECRET else ("missing_header" if not request.headers.get("x-telegram-bot-api-secret-token") else "mismatch")
-        logging.warning("flowly-40 webhook rejected reason=%s",reason)
+        logging.warning("flowly-41 webhook rejected reason=%s",reason)
         raise HTTPException(403, "bad secret")
     data = await request.json()
     support_request=((data.get("message") or {}).get("text") or "").split("@")[0].strip()=="/support"
     if support_request:
-        logging.warning("flowly-40 support received")
+        logging.warning("flowly-41 support received")
     bot = make_bot()
     try:
         if await is_spam(bot, data):
-            if support_request: logging.warning("flowly-40 support rate limited")
+            if support_request: logging.warning("flowly-41 support rate limited")
             return {"ok": True}
         update = Update.model_validate(data, context={"bot": bot})
         async with db.session():
             await ensure_ready(bot)
             await dp.feed_update(bot, update)
-            if support_request: logging.warning("flowly-40 support dispatch finished")
+            if support_request: logging.warning("flowly-41 support dispatch finished")
             await check_unsubs_if_due(bot)
     except DBBusy:
         raise HTTPException(503, "db busy")  # Telegram повторит этот апдейт позже

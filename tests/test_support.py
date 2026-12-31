@@ -41,10 +41,14 @@ class SupportTests(unittest.IsolatedAsyncioTestCase):
         rows = [[b.text for b in r] for r in index.main_kb(2).keyboard]
         self.assertEqual(rows, [[index.B_EARN, index.B_TASK], [index.B_PROFILE, index.B_TOP],
                                 [index.B_WD, index.B_PROMO], [index.HELP_MENU]])
+        self.assertEqual(index.main_kb(2).keyboard[3][0].style, "danger")
         calls = await self.send(2, index.HELP_MENU)
         buttons = calls[-1].reply_markup.inline_keyboard
         self.assertEqual(len(buttons), 3)
-        self.assertTrue(all(row[0].icon_custom_emoji_id for row in buttons))
+        self.assertEqual([row[0].icon_custom_emoji_id for row in buttons],
+                         ["5992430854909989581", "5884479287171485878", "5994297722574737553"])
+        for emoji_id in ("5789724345752358924", "5983150113483134607", "5884428842780594914"):
+            self.assertIn(emoji_id, calls[-1].text)
         self.assertIn("12:00", calls[-1].text)
         self.assertIn("сразу покажем статус заказа", calls[-1].text)
         self.assertNotIn("/tickets", calls[-1].text)
@@ -65,10 +69,11 @@ class SupportTests(unittest.IsolatedAsyncioTestCase):
             calls = await self.send(2, "Подробности & детали")
             self.assertIn(f"#{tid} принято", calls[-1].text)
             staff = [m for m in calls if m.chat_id == self.admin]
-            self.assertIn(index.SUPPORT_TOPICS[topic][0], staff[0].text)
-            self.assertIn("Первый <текст>", staff[1].text)
-            self.assertEqual(staff[2].photo, "screen")
-            self.assertIn("Подробности & детали", staff[3].text)
+            self.assertEqual(len(staff), 1)
+            self.assertIn(index.SUPPORT_TOPICS[topic][0], staff[0].caption)
+            self.assertIn("Первый &lt;текст&gt;", staff[0].caption)
+            self.assertEqual(staff[0].photo, "screen")
+            self.assertIn("Подробности &amp; детали", staff[0].caption)
             self.assertEqual(staff[0].reply_markup.inline_keyboard[0][0].callback_data, f"sup:reply:{tid}")
         self.assertEqual((await index.fetchone("SELECT count(*) n FROM tickets"))["n"], 0)
         calls = await self.send(3, click="sup:view:1")
@@ -91,3 +96,33 @@ class SupportTests(unittest.IsolatedAsyncioTestCase):
         calls = await self.send(2, index.B_PROFILE)
         self.assertIn("Ваш профиль", calls[-1].text)
         self.assertIsNone(await index.fetchone("SELECT * FROM support_cases"))
+
+    async def test_support_text_in_one_message(self):
+        calls = await self.send(2, click="sup:topic:idea")
+        self.assertIn("6039779802741739617", calls[-1].text)
+        await self.send(2, "Идея")
+        calls = await self.send(2, "Уточнение")
+        staff = [m for m in calls if m.chat_id == self.admin]
+        self.assertEqual(len(staff), 1)
+        for text in ("#1", "Что добавить", "Идея", "Уточнение"):
+            self.assertIn(text, staff[0].text)
+        self.assertEqual(staff[0].reply_markup.inline_keyboard[0][0].callback_data, "sup:reply:1")
+
+    async def test_support_long_caption_keeps_text_and_file(self):
+        await self.send(2, click="sup:topic:other")
+        await self.send(2, "Вопрос")
+        details = "Я" * 1000
+        calls = await self.send(2, caption=details, document=dict(
+            file_id="screenshot", file_unique_id="ss", mime_type="image/png"))
+        staff = [m for m in calls if m.chat_id == self.admin]
+        self.assertIn("Вопрос", staff[1].text)
+        self.assertIn(details, staff[2].text)
+        self.assertEqual(staff[3].document, "screenshot")
+
+    async def test_support_plain_emoji_fallback(self):
+        self.api.side_effect = [index.TelegramBadRequest(method=None, message="emoji unavailable"), True]
+        calls = await self.send(2, index.HELP_MENU)
+        self.assertNotIn("tg-emoji", calls[-1].text)
+        buttons = calls[-1].reply_markup.inline_keyboard
+        self.assertEqual([row[0].text for row in buttons],
+                         ["$ Оплата и возврат", "🎁 Что добавить", "💬 Другой вопрос"])
