@@ -40,12 +40,20 @@ class SupportTests(unittest.IsolatedAsyncioTestCase):
     async def test_keyboard(self):
         rows = [[b.text for b in r] for r in index.main_kb(2).keyboard]
         self.assertEqual(rows, [[index.B_EARN, index.B_TASK], [index.B_PROFILE, index.B_TOP],
-                                [index.B_WD, index.B_PROMO], [index.B_STARS, index.HELP_MENU]])
+                                [index.B_WD, index.B_PROMO], [index.HELP_MENU]])
         calls = await self.send(2, index.HELP_MENU)
         buttons = calls[-1].reply_markup.inline_keyboard
         self.assertEqual(len(buttons), 3)
         self.assertTrue(all(row[0].icon_custom_emoji_id for row in buttons))
         self.assertIn("12:00", calls[-1].text)
+        self.assertIn("сразу покажем статус заказа", calls[-1].text)
+        self.assertNotIn("/tickets", calls[-1].text)
+
+    async def test_support_payment_status(self):
+        await index.run("INSERT INTO withdrawals(user_id,status) VALUES(2,'paid'),(3,'pending')")
+        calls = await self.send(2, click="sup:topic:payment")
+        self.assertEqual(calls[-2].text, "Заявка на вывод #1 — выполнена.")
+        self.assertIn("Опишите вопрос", calls[-1].text)
 
     async def test_support_conversation(self):
         for tid, topic in enumerate(index.SUPPORT_TOPICS, 1):
@@ -80,6 +88,6 @@ class SupportTests(unittest.IsolatedAsyncioTestCase):
         await index.run("UPDATE users SET gate_ok=1 WHERE id=2")
         await self.send(2, click="sup:topic:idea")
         await self.send(2, "Первое")
-        calls = await self.send(2, index.B_STARS)
-        self.assertIn("Мои звёзды", calls[-1].text)
+        calls = await self.send(2, index.B_PROFILE)
+        self.assertIn("Ваш профиль", calls[-1].text)
         self.assertIsNone(await index.fetchone("SELECT * FROM support_cases"))

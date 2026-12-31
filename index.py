@@ -3,7 +3,7 @@
 Реферальный бот со звёздами — версия для Vercel (webhook + хранение базы в Redis/Upstash).
 Работает через api/index.py (FastAPI). Локально не запускается (нет polling).
 
-Flowly 39. Существующая база сохраняется. Окно MGram ОП (установи максимум 5 в самом MGram) → TGrass → свои.
+Flowly 40. Существующая база сохраняется. Окно MGram ОП (установи максимум 5 в самом MGram) → TGrass → свои.
 MGRAM_KEY нужен и для сверки ОП, и для отдельных заданий. При входе не вызываем /tasks.
 Без task_ids метод /tasks/check показывает последний список, если MGram его передал.
 Последний список может не содержать автоматическую ОП. При no_list продолжаем без второго списка.
@@ -220,7 +220,6 @@ MEDALS = [
 # ============================== КНОПКИ ==============================
 B_EARN = "⭐ Заработать звёзды"
 B_TASK = "💎 Задания"
-B_STARS = "⭐ Мои звёзды"
 HELP_MENU = "🆘 Поддержка"
 B_WD = "🎁 Вывести звёзды"
 B_PROFILE = "👤 Профиль"
@@ -252,10 +251,10 @@ def main_kb(uid: int) -> ReplyKeyboardMarkup:
         [KeyboardButton(text=B_EARN), KeyboardButton(text=B_TASK)],
         [KeyboardButton(text=B_PROFILE), KeyboardButton(text=B_TOP)],
         [KeyboardButton(text=B_WD), KeyboardButton(text=B_PROMO)],
-        [KeyboardButton(text=B_STARS), KeyboardButton(text=HELP_MENU)],
+        [KeyboardButton(text=HELP_MENU)],
     ]
     if uid in ADMIN_IDS:
-        rows.append([KeyboardButton(text=B_ADMIN), KeyboardButton(text="/tickets")])
+        rows.append([KeyboardButton(text=B_ADMIN)])
     return ReplyKeyboardMarkup(
         keyboard=rows,
         resize_keyboard=True,
@@ -3316,7 +3315,7 @@ async def cmd_reset(m: Message, state: FSMContext):
     if m.chat.type != "private" or not m.from_user:
         return
     if not await can_reset(m.from_user.id):
-        logging.info("flowly-39 reset denied uid=%s", m.from_user.id)
+        logging.info("flowly-40 reset denied uid=%s", m.from_user.id)
         return await m.answer("Нет доступа к /e. Попроси администратора выдать доступ этому аккаунту.")
     await state.clear()
     u, _ = await get_or_create_user(m.from_user)
@@ -3330,9 +3329,9 @@ async def cmd_reset(m: Message, state: FSMContext):
     try:
         await db.batch(ops)
     except sqlite3.Error:
-        logging.exception("flowly-39 reset failed uid=%s", uid)
+        logging.exception("flowly-40 reset failed uid=%s", uid)
         return await m.answer("Сброс не выполнен. Ошибка базы данных.")
-    logging.info("flowly-39 reset completed uid=%s", uid)
+    logging.info("flowly-40 reset completed uid=%s", uid)
     await m.answer("♻️ Аккаунт сброшен: заработок, задания и привязка к рефереру обнулены.\n"
                    "Теперь перейди по реферальной ссылке — и ты снова будешь считаться рефералом.")
 
@@ -3734,14 +3733,6 @@ async def gate_check(c: CallbackQuery):
 
 
 # ---------- Профиль / Топ ----------
-@user.message(F.text == B_STARS)
-async def my_stars(m: Message, state: FSMContext):
-    await state.clear()
-    u, _ = await get_or_create_user(m.from_user)
-    await m.answer(f"{STAR} <b>Мои звёзды</b>\n\nДоступно: {fmt(u['balance'])} ⭐\n"
-                   f"Заработано: {fmt(u['earned'])} ⭐\nВыведено: {fmt(u['withdrawn'])} ⭐")
-
-
 @user.message(F.text == B_PROFILE)
 async def profile(m: Message, state: FSMContext):
     await state.clear()
@@ -4233,8 +4224,7 @@ async def help_open(m: Message, state: FSMContext):
     await support_answer(m, f"{SUP_CHAT} <b>Поддержка</b>\n\n"
         f"{SUP_TIME} Операторы на связи: 12:00–22:00 МСК\n"
         f"{SUP_FAST} Отвечаем в среднем за 5–10 минут\n\n"
-        "Выберите, с чем нужна помощь. Передадим вопрос оператору.\n"
-        "Мои обращения — /tickets\nСпоры о начислениях — /refhelp", kb(*rows))
+        "Выберите, с чем нужна помощь, — сразу покажем статус заказа или передадим вопрос оператору.", kb(*rows))
 
 
 @user.message(Command("refhelp"))
@@ -4331,6 +4321,13 @@ async def support_click(c: CallbackQuery, state: FSMContext):
         await state.set_state(SupportSt.question)
         await state.update_data(topic=arg)
         await c.answer()
+        if arg == "payment":
+            order = await fetchone("SELECT id,status FROM withdrawals WHERE user_id=? ORDER BY id DESC LIMIT 1", (uid,))
+            if order:
+                statuses = {"pending": "на рассмотрении", "paid": "выполнена",
+                            "rejected": "отклонена", "cancelled": "отменена"}
+                status = statuses.get(order["status"], "уточняется")
+                await c.message.answer(f"Заявка на вывод #{order['id']} — {status}.")
         return await support_answer(c.message, f"{SUP_PEN} <b>Опишите вопрос</b>\n\n"
             "Напишите одним сообщением, что случилось. Можно сразу приложить скриншот — "
             "оператор увидит всё целиком и ответит без лишних уточнений.")
@@ -6669,7 +6666,7 @@ class ResetInputMiddleware(BaseMiddleware):
 
     async def __call__(self, handler, event, data):
         text = event.text or ""
-        menu = (B_EARN, B_TASK, B_WD, B_PROFILE, B_TOP, B_PROMO, B_ADMIN, HELP_MENU, B_STARS, "💬 Поддержка", "💎 Задание")
+        menu = (B_EARN, B_TASK, B_WD, B_PROFILE, B_TOP, B_PROMO, B_ADMIN, HELP_MENU, "💬 Поддержка", "💎 Задание")
         if data.get("raw_state") and (text in menu or text.startswith("/")):
             await data["state"].clear()
             data["raw_state"] = None
@@ -6703,7 +6700,7 @@ def same(a: str, b: str) -> bool:
     return bool(a) and bool(b) and hmac.compare_digest(a.encode(), b.encode())
 
 
-BUILD_TAG="flowly-39"
+BUILD_TAG="flowly-40"
 
 
 @app.get("/api/version")
@@ -6718,22 +6715,22 @@ async def webhook(request: Request):
     if not WEBHOOK_SECRET or not same(request.headers.get("x-telegram-bot-api-secret-token", ""),
                                         WEBHOOK_SECRET):
         reason="missing_env" if not WEBHOOK_SECRET else ("missing_header" if not request.headers.get("x-telegram-bot-api-secret-token") else "mismatch")
-        logging.warning("flowly-39 webhook rejected reason=%s",reason)
+        logging.warning("flowly-40 webhook rejected reason=%s",reason)
         raise HTTPException(403, "bad secret")
     data = await request.json()
     support_request=((data.get("message") or {}).get("text") or "").split("@")[0].strip()=="/support"
     if support_request:
-        logging.warning("flowly-39 support received")
+        logging.warning("flowly-40 support received")
     bot = make_bot()
     try:
         if await is_spam(bot, data):
-            if support_request: logging.warning("flowly-39 support rate limited")
+            if support_request: logging.warning("flowly-40 support rate limited")
             return {"ok": True}
         update = Update.model_validate(data, context={"bot": bot})
         async with db.session():
             await ensure_ready(bot)
             await dp.feed_update(bot, update)
-            if support_request: logging.warning("flowly-39 support dispatch finished")
+            if support_request: logging.warning("flowly-40 support dispatch finished")
             await check_unsubs_if_due(bot)
     except DBBusy:
         raise HTTPException(503, "db busy")  # Telegram повторит этот апдейт позже
