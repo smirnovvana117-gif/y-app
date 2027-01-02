@@ -3,7 +3,7 @@
 Реферальный бот со звёздами — версия для Vercel (webhook + хранение базы в Redis/Upstash).
 Работает через api/index.py (FastAPI). Локально не запускается (нет polling).
 
-Flowly 47. Существующая база сохраняется. Окно MGram ОП (установи максимум 5 в самом MGram) → TGrass → свои.
+Flowly 48. Существующая база сохраняется. Окно MGram ОП (установи максимум 5 в самом MGram) → TGrass → свои.
 MGRAM_KEY нужен и для сверки ОП, и для отдельных заданий. При входе не вызываем /tasks.
 Без task_ids метод /tasks/check показывает последний список, если MGram его передал.
 Последний список может не содержать автоматическую ОП. При no_list продолжаем без второго списка.
@@ -3272,7 +3272,7 @@ async def cmd_reset(m: Message, state: FSMContext):
     if m.chat.type != "private" or not m.from_user:
         return
     if not await can_reset(m.from_user.id):
-        logging.info("flowly-47 reset denied uid=%s", m.from_user.id)
+        logging.info("flowly-48 reset denied uid=%s", m.from_user.id)
         return await m.answer("Нет доступа к /e. Попроси администратора выдать доступ этому аккаунту.")
     await state.clear()
     u, _ = await get_or_create_user(m.from_user)
@@ -3286,9 +3286,9 @@ async def cmd_reset(m: Message, state: FSMContext):
     try:
         await db.batch(ops)
     except sqlite3.Error:
-        logging.exception("flowly-47 reset failed uid=%s", uid)
+        logging.exception("flowly-48 reset failed uid=%s", uid)
         return await m.answer("Сброс не выполнен. Ошибка базы данных.")
-    logging.info("flowly-47 reset completed uid=%s", uid)
+    logging.info("flowly-48 reset completed uid=%s", uid)
     await clear_gate_prompt(m.bot, uid)
     if u["policy_prompt"]:
         try:
@@ -3737,23 +3737,64 @@ async def profile(m: Message, state: FSMContext):
     await m.answer(await profile_text(m.from_user.id), reply_markup=policy_link_kb())
 
 
+async def top_view(uid: int, weekly: bool = False):
+    period = "За всё время"
+    date_filter = ""
+    dates = ()
+    if weekly:
+        end = datetime.fromisoformat(today()).date()
+        start = end - timedelta(days=6)
+        period = f"За неделю · {start:%d.%m.%Y} – {end:%d.%m.%Y}"
+        date_filter = "AND created_at >= ? AND created_at < ?"
+        dates = (start.isoformat(), (end + timedelta(days=1)).isoformat())
+
+    # Один и тот же набор регистраций для лидеров, личного счёта и места.
+    rows = await fetchall(
+        f"""
+        WITH counts AS (
+            SELECT referrer_id AS id, COUNT(*) AS cnt FROM users
+            WHERE referrer_id IS NOT NULL {date_filter}
+            GROUP BY referrer_id
+        ), mine AS (
+            SELECT COALESCE((SELECT cnt FROM counts WHERE id=?), 0) AS cnt
+        ), leaders AS (
+            SELECT * FROM counts ORDER BY cnt DESC, id LIMIT 5
+        )
+        SELECT l.cnt, u.full_name AS name, m.cnt AS personal,
+               1 + (SELECT COUNT(*) FROM counts WHERE cnt > m.cnt) AS place
+        FROM mine m LEFT JOIN leaders l ON 1 LEFT JOIN users u ON u.id=l.id
+        ORDER BY l.cnt DESC, l.id
+        """, (*dates, uid))
+    lines = [f"{TROPHY} <b>Топ 5 по приглашениям:</b>", f"<i>{period}</i>\n"]
+    for i, r in enumerate(rows):
+        if r["cnt"] is None:
+            lines.append("За этот период пока нет приглашений.")
+            break
+        lines.append(f"{MEDALS[i]} {esc(r['name'])} — рефералов: {r['cnt']}")
+    mine = rows[0]["personal"]
+    if mine:
+        lines.append(f"\n{TROPHY} Ты на {rows[0]['place']} месте! Рефералов: {mine}")
+    else:
+        lines.append(f"\n{TROPHY} Ты пока вне рейтинга. Рефералов: 0")
+    markup = kb([
+        btn("📅 За неделю", cb="top:week", style="primary" if weekly else None),
+        btn("🏆 За всё время", cb="top:all", style=None if weekly else "primary"),
+    ])
+    return "\n".join(lines), markup
+
+
 @user.message(F.text == B_TOP)
 async def top(m: Message, state: FSMContext):
     await state.clear()
     await get_or_create_user(m.from_user)
-    rows = await fetchall(
-        "SELECT r.referrer_id AS id, COUNT(*) AS cnt, u.full_name AS name FROM users r "
-        "LEFT JOIN users u ON u.id=r.referrer_id WHERE r.referrer_id IS NOT NULL "
-        "GROUP BY r.referrer_id ORDER BY cnt DESC, r.referrer_id ASC LIMIT 5")
-    lines = [f"{TROPHY} <b>Топ 5 по приглашениям:</b>\n"]
-    for i, r in enumerate(rows):
-        lines.append(f"{MEDALS[i]} {esc(r['name'])} — рефералов: {r['cnt']}")
-    mine = await ref_count(m.from_user.id)
-    place = (await fetchone(
-        "SELECT COUNT(*) c FROM (SELECT referrer_id FROM users WHERE referrer_id IS NOT NULL "
-        "GROUP BY referrer_id HAVING COUNT(*) > ?)", (mine,)))["c"] + 1
-    lines.append(f"\n{TROPHY} Ты на {place} месте! Рефералов: {mine}")
-    await m.answer("\n".join(lines))
+    text, markup = await top_view(m.from_user.id)
+    await m.answer(text, reply_markup=markup)
+
+
+@user.callback_query(F.data.in_({"top:week", "top:all"}))
+async def top_period(c: CallbackQuery):
+    await c.answer()
+    await edit(c, *await top_view(c.from_user.id, weekly=c.data == "top:week"))
 
 
 # ---------- Промокод ----------
@@ -6786,7 +6827,7 @@ def same(a: str, b: str) -> bool:
     return bool(a) and bool(b) and hmac.compare_digest(a.encode(), b.encode())
 
 
-BUILD_TAG="flowly-47"
+BUILD_TAG="flowly-48"
 
 
 @app.get("/api/version")
@@ -6801,22 +6842,22 @@ async def webhook(request: Request):
     if not WEBHOOK_SECRET or not same(request.headers.get("x-telegram-bot-api-secret-token", ""),
                                         WEBHOOK_SECRET):
         reason="missing_env" if not WEBHOOK_SECRET else ("missing_header" if not request.headers.get("x-telegram-bot-api-secret-token") else "mismatch")
-        logging.warning("flowly-47 webhook rejected reason=%s",reason)
+        logging.warning("flowly-48 webhook rejected reason=%s",reason)
         raise HTTPException(403, "bad secret")
     data = await request.json()
     support_request=((data.get("message") or {}).get("text") or "").split("@")[0].strip()=="/support"
     if support_request:
-        logging.warning("flowly-47 support received")
+        logging.warning("flowly-48 support received")
     bot = make_bot()
     try:
         if await is_spam(bot, data):
-            if support_request: logging.warning("flowly-47 support rate limited")
+            if support_request: logging.warning("flowly-48 support rate limited")
             return {"ok": True}
         update = Update.model_validate(data, context={"bot": bot})
         async with db.session():
             await ensure_ready(bot)
             await dp.feed_update(bot, update)
-            if support_request: logging.warning("flowly-47 support dispatch finished")
+            if support_request: logging.warning("flowly-48 support dispatch finished")
             await check_unsubs_if_due(bot)
     except DBBusy:
         raise HTTPException(503, "db busy")  # Telegram повторит этот апдейт позже
